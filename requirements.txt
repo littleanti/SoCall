@@ -1,0 +1,45 @@
+# 1. 핵심 의존성 고정 (가장 중요: TTS와 최신 라이브러리 간 충돌 방지)
+numpy>=1.24.3,<2.0.0
+networkx>=2.5,<3.0
+scipy<1.13.0
+transformers==4.36.2  # TTS 0.22.0 호환성 필수
+
+# 2. 영상 처리 라이브러리
+opencv-python<4.9.0
+scikit-image<0.22.0
+pillow
+imageio
+imageio-ffmpeg
+
+# 3. UI 및 LLM 프레임워크
+streamlit
+watchdog
+langchain
+langchain-ollama
+langchain-core
+
+# 4. 음성 합성 의존성 (TTS 본체 제외)
+librosa
+coqpit
+pysbd
+anyascii
+
+# 5. 토킹헤드 영상 생성 (SadTalker 의존성)
+face_alignment
+dlib
+gfpgan
+basicsr
+facexlib
+kornia
+yacs
+pydub
+numba
+resampy
+pyyaml
+safetensors
+tqdm
+
+# 6. 시스템 유틸리티
+python-dotenv
+requests
+ffmpeg-python
