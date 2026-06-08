@@ -112,13 +112,15 @@ SoCall/
 - [x] (Phase 4c 앞당김) `.gitignore`에 `frontend/node_modules`·`frontend/dist` + Python `lib/` 패턴이 `frontend/src/lib/`를 무시하던 문제 재포함(`!frontend/src/lib/`)
 - **출구 조건 충족**: `npm install` + `npm run build`(tsc 0 에러 + vite build, dist 생성) green. 적대적 리뷰 approve. *(브라우저 실행/세션 생성 live 확인은 백엔드 기동 필요 — Phase 5/수동)*
 
-### Phase 3 — React 통화 화면 (상태머신 이식)
-- [ ] 3a. `lib/ws.ts`: WebSocket(ws/wss 스위치, keepalive, 재연결) 캡슐화
-- [ ] 3b. `routes/CallPage.tsx`: 비디오 3개 useRef, idle 더블 버퍼 스왑, blob URL 생성/revoke
-- [ ] 3c. AudioContext 제스처 unlock(전송 핸들러 내 동기), 응답 영상 muted 재생 + Web Audio 음성 동기
-- [ ] 3d. WS job_complete 처리 + 폴링 폴백, 단일 useEffect cleanup(ws/interval/blob/audio), StrictMode idempotent
-- [ ] 3e. 대화 기록 표시/로드, LLM 모드 상태 표시(FR-22)
-- **출구 조건**: 통화 전 플로우가 React에서 기존과 동등하게 동작.
+### Phase 3 — React 통화 화면 (상태머신 이식) ✅ 완료(2026-06-09, build green)
+- [x] 3a. `lib/ws.ts`: WebSocket(ws/wss, 30s keepalive, 재연결) 캡슐화 + `isOpen()` 접근자(폴백 판정용), 멱등 connect
+- [x] 3b. `routes/CallPage.tsx`: 비디오 3개 useRef, idle 더블 버퍼 스왑(pickNext/preload/swap), blob URL 생성/revoke
+- [x] 3c. AudioContext 제스처 unlock(handleSend 내 동기, mount effect 금지), 응답 영상 muted 재생 + Web Audio 음성 동기
+- [x] 3d. WS job_complete + 폴링 폴백(소켓 미OPEN 시 발화 — 리뷰가 회귀 잡아 Fix), 단일 useEffect cleanup(ws/timeout/blob/audio/AudioContext), StrictMode 멱등
+- [x] 3e. 대화 기록 표시/로드, LLM 모드 상태 표시(FR-22, ollama이면 "로컬 모드" 뱃지)
+- **출구 조건 충족(정적)**: `npm run build`(tsc 0 + vite) green, 적대적 리뷰 통과(차단 1건 Fix됨). *(브라우저 live 통화는 백엔드 기동 필요 — Phase 5/수동)*
+
+> Phase 3 후속(Phase 4에서 처리): WS job_complete 푸시(`server.py:_monitor_job`)에 `llm_provider` 미포함 → FR-22 뱃지가 WS 주경로에서 미표시. **Phase 4에서 server.py WS 메시지에 `llm_provider` 추가** 필요.
 
 ### Phase 4 — 서빙 통합 + 정리
 - [ ] 4a. `server.py`: StaticFiles로 `frontend/dist/` 서빙 + SPA 폴백(/api·/media·/ws를 먼저 등록)
