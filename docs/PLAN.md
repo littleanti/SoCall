@@ -92,15 +92,17 @@ SoCall/
 - [x] 0.5d. 정적 검증 완료: `git status` rename 확인, config 경로 해석 검증(vendored→REPO_ROOT / 소스옆→backend/), 디렉터리 존재 확인, `py_compile` 4개 모듈 OK, `import config` 정상. *(torch/TTS 전체 로드·GPU 통화 실행은 모델 가중치 필요로 미실행 — 정적 검증까지)*
 - **출구 조건 충족**: 소스가 `backend/`로 정리되고 경로/임포트가 의도대로 해석됨. 변경은 **미커밋**(사용자 요청 시 커밋).
 
-### Phase 1 — 백엔드 하이브리드 LLM 스왑 (Phase 0, 0.5 이후)
-- [ ] 1a. `backend/config.py`: `GEMINI_MODEL="gemini-3.1-flash-lite"`/`OLLAMA_MODEL`/`GEMINI_API_KEY_HELP_URL`/`GEMINI_THINKING_BUDGET`/`DIST_DIR`(=`REPO_ROOT/frontend/dist`) 추가
-- [ ] 1b. `pipeline.py`: 전역 `_llm` 싱글톤 제거(키 교차유출 방지), `get_ollama_llm()`(무키 싱글톤) + `build_gemini_llm(api_key)`(`ChatGoogleGenerativeAI`, 호출마다 생성) 분리
-- [ ] 1c. `pipeline.py`: `generate_response(..., api_key=)` 하이브리드 라우팅 + persora식 에러 분류기 이식 + 폴백 로직 + thinking_budget 적용
-- [ ] 1d. `session_manager.py`: `Session.api_key` 필드(in-memory 전용), `create_session(api_key=)`, `_run_pipeline`에서 `session.api_key` 전달 + `job.llm_provider` 기록
-- [ ] 1e. `server.py`: `/api/session`에 `api_key: str | None = Form(None)` 추가하여 forward, `/api/status`에 `llm_provider` 선택 포함
-- [ ] 1f. `requirements.txt`: `langchain-google-genai` 추가, langchain-ollama 유지(폴백)
-- [ ] 1g. **빠른 검증**: 기존 Jinja `upload.html`에 키 입력 임시 추가 → 키 있음/없음/잘못된키 3경로 end-to-end 동작 확인
-- **출구 조건**: React 없이도 하이브리드 LLM이 동작·폴백·에러처리 검증 완료.
+### Phase 1 — 백엔드 하이브리드 LLM 스왑 (Phase 0, 0.5 이후) ✅ 구현 완료(2026-06-09, 정적 검증)
+- [x] 1a. `backend/config.py`: `GEMINI_MODEL="gemini-3.1-flash-lite"`/`OLLAMA_MODEL`/`LLM_MODEL`(별칭)/`GEMINI_API_KEY_HELP_URL`/`GEMINI_THINKING_BUDGET=0`/`DIST_DIR`(=`REPO_ROOT/frontend/dist`) 추가
+- [x] 1b. `backend/pipeline.py`: 전역 `_llm` 싱글톤 제거(키 교차유출 방지), `get_ollama_llm()`(무키 싱글톤) + `build_gemini_llm(api_key)`(`ChatGoogleGenerativeAI`, 호출마다 생성, lazy import) 분리
+- [x] 1c. `backend/pipeline.py`: `generate_response(..., api_key=) -> (text, provider)` 하이브리드 라우팅 + persora식 `_classify_llm_error` 이식 + 전 카테고리 Ollama 폴백 + **thinking_budget 네이티브 생성자 파라미터로 정정**(context7 문서 확인)
+- [x] 1d. `backend/session_manager.py`: `Session.api_key`(in-memory 전용, 디스크/로그 금지) + `Job.llm_provider`, `create_session(api_key=)`, `_run_pipeline`에서 전달·기록
+- [x] 1e. `backend/server.py`: `/api/session`에 `api_key=Form(None)` forward, `/api/status`에 `llm_provider` 포함, `/api/history` 등엔 키 미노출
+- [x] 1f. `backend/requirements.txt`: `langchain-google-genai==4.2.4` + `langchain-core==1.4.1` 핀 추가, langchain-ollama 유지(폴백)
+- [~] 1g. 임시 키 입력 UI를 `backend/templates/upload.html`에 추가(localStorage prefill, Phase 2 React로 교체 예정). **live end-to-end(키 有/無/오류 3경로)는 미실행** — `pip install` + Ollama 기동 + 실제 Gemini 키 필요(수동 단계)
+- **출구 조건(정적)**: 구현·적대적 리뷰 통과(approve-with-nits, 차단 0), `py_compile` OK. **live 실행 검증은 의존성 설치 후 수동 수행 필요.**
+
+> Phase 1 리뷰 후속(비차단): ① 잘못된 키→Ollama 폴백 시 "로컬 모드 전환"을 사용자에게 안내(Phase 2 프론트 `llm_provider` 표시). ② `_classify_llm_error` 5xx 부분문자열 매칭 정밀화(현재 라벨링만 영향). ③ (선행 버그·범위 외) `ChatPromptTemplate.from_messages`가 history의 리터럴 `{}`를 템플릿 변수로 파싱 → 별도 수정 권장.
 
 ### Phase 2 — React 프론트 툴체인 + 설정 화면
 - [ ] 2a. `frontend/` 생성: package.json, vite.config.ts(base:'/', proxy), tsconfig, tailwind/postcss config, index.html(모바일 meta)

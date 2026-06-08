@@ -22,8 +22,9 @@ websockets
 python-multipart
 jinja2
 langchain
-langchain-ollama
-langchain-core
+langchain-ollama  # 폴백 LLM 제공자 (Ollama qwen3:4b)
+langchain-google-genai==4.2.4  # 기본 LLM 제공자 (Gemini) — Phase 0 dry-run 검증 핀
+langchain-core==1.4.1  # langchain-google-genai 가 요구 (langchain/langchain-ollama 호환 범위 내)
 
 # 5. Audio synthesis dependencies (excluding main TTS)
 librosa

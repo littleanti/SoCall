@@ -32,6 +32,7 @@ class Job:
     video_filename: str | None = None
     audio_filename: str | None = None
     error: str | None = None
+    llm_provider: str | None = None  # "gemini" | "ollama" (상태 표시용, 선택)
 
 
 @dataclass
@@ -45,6 +46,8 @@ class Session:
     conversation_history: list[dict] = field(default_factory=list)
     jobs: dict[str, Job] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
+    # in-memory 전용: 디스크(SESSION_DIR)·로그·API 응답에 절대 기록하지 않음 (DR-3).
+    api_key: str | None = None
 
 
 class SessionManager:
@@ -59,8 +62,13 @@ class SessionManager:
         source_image_data: bytes,
         ref_audio_data: bytes,
         chat_history: str,
+        api_key: str | None = None,
     ) -> Session:
-        """새 세션을 생성하고 파일을 저장합니다."""
+        """새 세션을 생성하고 파일을 저장합니다.
+
+        주의: api_key 는 Session 에 in-memory 로만 보관하며,
+        source.jpg/ref_audio.wav 등 어떤 파일에도 기록하지 않습니다 (DR-3).
+        """
         session_id = uuid.uuid4().hex[:12]
         session_dir = os.path.join(SESSION_DIR, session_id)
         os.makedirs(session_dir, exist_ok=True)
@@ -81,6 +89,7 @@ class SessionManager:
             persona=persona,
             source_image=image_path,
             ref_audio=audio_path,
+            api_key=api_key,
         )
         with self._lock:
             self._sessions[session_id] = session
@@ -123,12 +132,14 @@ class SessionManager:
         """백그라운드에서 LLM → TTS → SadTalker 파이프라인을 실행합니다."""
         job.status = "processing"
         try:
-            # 1. LLM 응답
-            response_text = generate_response(
+            # 1. LLM 응답 (하이브리드: 키 有→Gemini, 실패/無→Ollama 폴백)
+            response_text, provider = generate_response(
                 user_text,
                 session.persona,
                 session.conversation_history,
+                api_key=session.api_key,
             )
+            job.llm_provider = provider
             job.response_text = response_text
             session.conversation_history.append({"role": "assistant", "content": response_text})
 

@@ -36,7 +36,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 
 from config import (
-    LLM_MODEL, LLM_TEMPERATURE,
+    GEMINI_MODEL, OLLAMA_MODEL, LLM_TEMPERATURE, GEMINI_THINKING_BUDGET,
     TTS_MODEL, TTS_LANGUAGE,
     SADTALKER_DIR, SADTALKER_CHECKPOINT_DIR, SADTALKER_RESULT_DIR,
     OUTPUT_DIR, IDLE_DURATION_SEC, NOISE_AMPLITUDE,
@@ -110,15 +110,114 @@ def get_speaker_latents(speaker_wav_path: str):
     return gpt_cond_latent, speaker_embedding
 
 
-_llm = None
+# ──────────────────────────────────────────────
+# 하이브리드 LLM 제공자 (Gemini 기본 + Ollama 폴백)
+# ──────────────────────────────────────────────
+#
+# 보안 주의:
+#   - 전역 _llm 싱글톤은 제거되었습니다. 세션마다 다른 Gemini 키를 사용하므로
+#     단일 전역 인스턴스를 캐시하면 한 사용자의 키가 다른 세션으로 유출됩니다.
+#   - Ollama(폴백)는 키가 없으므로 무키 싱글톤 캐시가 안전합니다.
+#   - api_key·프롬프트·응답은 절대 로그에 남기지 않습니다.
 
 
-def get_llm():
-    """LLM 인스턴스를 싱글턴으로 반환합니다."""
-    global _llm
-    if _llm is None:
-        _llm = ChatOllama(model=LLM_MODEL, temperature=LLM_TEMPERATURE)
-    return _llm
+class LLMError(Exception):
+    """LLM 응답 생성 관련 에러 (Gemini·Ollama 모두 실패 시)."""
+
+
+_ollama_llm = None
+
+
+def get_ollama_llm():
+    """폴백 LLM(Ollama). 키가 없으므로 무키 싱글톤 캐시가 안전합니다."""
+    global _ollama_llm
+    if _ollama_llm is None:
+        _ollama_llm = ChatOllama(model=OLLAMA_MODEL, temperature=LLM_TEMPERATURE)
+    return _ollama_llm
+
+
+def build_gemini_llm(api_key: str):
+    """
+    세션 키로 Gemini 클라이언트를 생성합니다 (호출마다 생성, 전역 캐시 금지).
+
+    langchain_google_genai 는 지연(lazy) 임포트합니다 (TTS/SadTalker import guard와
+    동일 패턴). 이렇게 하면 패키지가 아직 설치되지 않아도 Ollama 전용 동작이 가능하고,
+    Gemini가 실제로 요청될 때만 명확한 에러를 발생시킵니다.
+    """
+    try:
+        from langchain_google_genai import ChatGoogleGenerativeAI
+    except ImportError as e:
+        raise LLMError(
+            "Gemini 사용을 위해 'langchain-google-genai' 패키지가 필요합니다. "
+            "requirements.txt 설치 후 다시 시도하세요."
+        ) from e
+
+    kwargs = {
+        "model": GEMINI_MODEL,
+        "google_api_key": api_key,
+        "temperature": LLM_TEMPERATURE,
+    }
+
+    # thinking budget 은 gemini-* 모델에만 적용 (gemma 계열은 미지원).
+    # langchain-google-genai 는 thinking_budget 을 ChatGoogleGenerativeAI 의 *최상위
+    # 생성자 파라미터*로 받습니다 (내부적으로 ThinkingConfig(thinking_budget=...) 로 구성 —
+    # chat_models._build_thinking_config). thinking_budget=0 은 추론을 꺼 지연을 줄이며
+    # (persora 가 gemini-3.1-flash-lite 에서 동일하게 사용), 검증된 네이티브 필드라
+    # 생성자에서 안전하게 처리됩니다. 모델이 값을 무시하더라도 호출은 정상 동작하므로
+    # '조용한 Ollama 강등' 위험이 없습니다.
+    # 참고: Gemini 3+ 계열은 thinking_level 이 thinking_budget 보다 우선합니다(둘 다 주면
+    # 경고). 여기서는 thinking_budget 만 설정하므로 그대로 전달됩니다.
+    if GEMINI_MODEL.startswith("gemini-") and GEMINI_THINKING_BUDGET is not None:
+        kwargs["thinking_budget"] = GEMINI_THINKING_BUDGET
+
+    return ChatGoogleGenerativeAI(**kwargs)
+
+
+def _classify_llm_error(exc: Exception) -> str:
+    """
+    persora gemini.ts(124-176) 에러 분류 이식.
+    반환값: "auth" | "quota" | "timeout" | "network" | "server" | "unknown".
+    폴백 여부 판단에 사용 (키·프롬프트·응답은 참조하지 않음).
+    """
+    msg = str(exc).lower()
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+
+    def has(*keys):
+        return any(k in msg for k in keys)
+
+    # 인증 (400/403, API_KEY_INVALID 등)
+    if status in (400, 401, 403) or has(
+        "api_key", "api key", "permission", "unauthor", "forbidden",
+        "invalid argument", "invalid_argument",
+    ):
+        return "auth"
+    # 할당량/레이트리밋 (429)
+    if status == 429 or has("quota", "rate limit", "resource_exhausted", "resource exhausted"):
+        return "quota"
+    # 타임아웃
+    if has("timeout", "timed out", "deadline"):
+        return "timeout"
+    # 5xx 서버 오류
+    if (isinstance(status, int) and 500 <= status < 600) or has(
+        "internal", "unavailable", "503", "500", "502", "504",
+    ):
+        return "server"
+    # 네트워크/연결
+    if has("connection", "network", "dns", "ssl", "socket", "unreachable", "getaddrinfo"):
+        return "network"
+    return "unknown"
+
+
+def _build_chain_messages(persona_prompt: str, conversation_history):
+    """ChatPromptTemplate 메시지 리스트 구성 (제공자 무관)."""
+    messages = [("system", persona_prompt)]
+    if conversation_history:
+        recent = conversation_history[-10:]
+        for msg in recent:
+            role = "human" if msg["role"] == "user" else "ai"
+            messages.append((role, msg["content"]))
+    messages.append(("human", "{input}"))
+    return messages
 
 
 # SadTalker 모델 싱글턴
@@ -175,25 +274,68 @@ def build_persona(chat_history: str) -> str:
 # LLM 응답 생성
 # ──────────────────────────────────────────────
 
+def _invoke_chain(llm, persona_prompt, conversation_history, user_text) -> str:
+    """기존 ChatPromptTemplate | llm | StrOutputParser 체인 (제공자 객체만 교체)."""
+    messages = _build_chain_messages(persona_prompt, conversation_history)
+    prompt = ChatPromptTemplate.from_messages(messages)
+    chain = prompt | llm | StrOutputParser()
+    return chain.invoke({"input": user_text})
+
+
 def generate_response(
     user_text: str,
     persona_prompt: str,
     conversation_history: list[dict] | None = None,
-) -> str:
-    """LLM 응답을 생성합니다."""
-    messages = [("system", persona_prompt)]
+    api_key: str | None = None,
+) -> tuple[str, str]:
+    """
+    LLM 응답을 생성합니다.
 
-    if conversation_history:
-        recent = conversation_history[-10:]
-        for msg in recent:
-            role = "human" if msg["role"] == "user" else "ai"
-            messages.append((role, msg["content"]))
+    라우팅:
+      - api_key 있음 → Gemini 시도. 인증(400/403)/네트워크/타임아웃/할당량(429)/5xx
+        오류 시 Ollama 폴백(가능 시).
+      - api_key 없음 → Ollama.
+      - 둘 다 실패 → LLMError.
 
-    messages.append(("human", "{input}"))
+    Returns:
+        (응답 텍스트, 사용 제공자 "gemini" | "ollama")
+    """
+    # 키 미입력 → 로컬 Ollama
+    if not api_key:
+        try:
+            text = _invoke_chain(
+                get_ollama_llm(), persona_prompt, conversation_history, user_text
+            )
+            return text, "ollama"
+        except Exception as e:
+            # 키·프롬프트·응답 미노출: 분류만 메시지에 포함.
+            raise LLMError(
+                f"로컬 모델(Ollama) 응답 생성에 실패했습니다 ({_classify_llm_error(e)}). "
+                "Ollama 서버 기동 및 모델 설치 상태를 확인하세요."
+            ) from e
 
-    prompt = ChatPromptTemplate.from_messages(messages)
-    chain = prompt | get_llm() | StrOutputParser()
-    return chain.invoke({"input": user_text})
+    # 키 입력 → Gemini 시도
+    try:
+        gemini = build_gemini_llm(api_key)
+        text = _invoke_chain(gemini, persona_prompt, conversation_history, user_text)
+        return text, "gemini"
+    except LLMError:
+        # build_gemini_llm 의 패키지 미설치 등 — Ollama 폴백 시도로 넘어감.
+        category = "unknown"
+    except Exception as e:
+        category = _classify_llm_error(e)
+
+    # Gemini 실패 → Ollama 폴백
+    try:
+        text = _invoke_chain(
+            get_ollama_llm(), persona_prompt, conversation_history, user_text
+        )
+        return text, "ollama"
+    except Exception as e:
+        raise LLMError(
+            f"Gemini 호출 실패({category}) 후 로컬 모델(Ollama) 폴백도 실패했습니다. "
+            "키 유효성 또는 Ollama 서버 상태를 확인하세요."
+        ) from e
 
 
 # ──────────────────────────────────────────────

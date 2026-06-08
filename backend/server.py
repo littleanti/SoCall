@@ -76,12 +76,15 @@ async def create_session(
     photo: UploadFile = File(...),
     audio: UploadFile = File(...),
     chat_history: str = Form(...),
+    api_key: str | None = Form(None),  # 선택 입력: Gemini 키 (in-memory 전용, 미응답)
 ):
     """세션 생성 + idle 영상 생성"""
     photo_data = await photo.read()
     audio_data = await audio.read()
 
-    session = manager.create_session(photo_data, audio_data, chat_history)
+    # 주의: api_key 는 manager 로만 전달되어 Session 에 in-memory 보관됨.
+    # 응답·로그·디스크에 절대 포함하지 않음 (DR-3).
+    session = manager.create_session(photo_data, audio_data, chat_history, api_key=api_key)
 
     # idle 영상 생성 (동기, GPU 작업이므로 스레드에서 실행)
     loop = asyncio.get_event_loop()
@@ -138,6 +141,8 @@ async def get_status(session_id: str, job_id: str):
         result["video_url"] = f"/media/{session_id}/{job.video_filename}"
         result["audio_url"] = f"/media/{session_id}/{job.audio_filename}"
         result["response_text"] = job.response_text
+        if job.llm_provider:  # 사용 제공자 표시 (선택). 키는 절대 미포함.
+            result["llm_provider"] = job.llm_provider
     elif job.status == "error":
         result["error"] = job.error
     return JSONResponse(result)
