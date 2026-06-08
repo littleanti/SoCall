@@ -122,11 +122,13 @@ SoCall/
 
 > Phase 3 후속(Phase 4에서 처리): WS job_complete 푸시(`server.py:_monitor_job`)에 `llm_provider` 미포함 → FR-22 뱃지가 WS 주경로에서 미표시. **Phase 4에서 server.py WS 메시지에 `llm_provider` 추가** 필요.
 
-### Phase 4 — 서빙 통합 + 정리
-- [ ] 4a. `server.py`: StaticFiles로 `frontend/dist/` 서빙 + SPA 폴백(/api·/media·/ws를 먼저 등록)
-- [ ] 4b. 기존 Jinja `TemplateResponse` 라우트 retire, `templates/`·`static/`(call.js 등) 제거
-- [ ] 4c. `.gitignore`: `frontend/node_modules` + `frontend/dist`(커밋하지 않음 — 배포 시 항상 빌드)
-- [ ] 4d. README.md / AGENTS.md 갱신: 하이브리드 LLM, 2-step 빌드(`npm run build` → `python server.py`), Node 요구 명시
+### Phase 4 — 서빙 통합 + 정리 ✅ 완료(2026-06-09, build+py_compile green)
+- [x] 4a. `backend/server.py`: `/assets` StaticFiles 마운트 + catch-all `spa_fallback`(딥링크→index.html, 실제 파일 반환, dist 미빌드 시 503 안내, 경로탈출 `commonpath` 가드) — /api·/media·/ws 뒤에 등록. + **WS job_complete에 `llm_provider` 추가**(Phase 3 후속, FR-22)
+- [x] 4b. Jinja `TemplateResponse` 라우트·`Jinja2Templates`·`/static` 마운트 제거, `backend/templates/`·`backend/static/` `git rm`(6파일)
+- [x] 4c. `.gitignore`: `frontend/node_modules`+`frontend/dist` (Phase 2에서 반영)
+- [x] 4d. README.md / AGENTS.md 갱신: 하이브리드 LLM, 2-step 빌드(`npm run build` → `python backend/server.py`) + 개발모드(`npm run dev` proxy), Node 요구 명시
+- [x] 4e. `backend/config.py`: 미사용 `TEMPLATES_DIR`/`STATIC_DIR` + makedirs 제거
+- **출구 조건 충족(정적)**: `npm run build` green + `py_compile` OK + Jinja 잔존 0, 적대적 리뷰 approve. *(서버 기동 live 서빙은 GPU/모델 필요 — Phase 5/수동)*
 
 ### Phase 5 — 검증 + 리뷰 루프 (별도 레인)
 - [ ] 5a. 백엔드 4경로 수동 검증(키 有→Gemini / 키 無→Ollama / Gemini 실패→폴백 / 잘못된 키→친절 오류)

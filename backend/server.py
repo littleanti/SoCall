@@ -1,7 +1,7 @@
 """
 SoCall FastAPI 서버
 
-업로드 페이지, 통화 페이지, REST API, WebSocket을 모두 제공합니다.
+REST API, WebSocket, 미디어 서빙, 그리고 React SPA(frontend/dist) 정적 서빙을 담당합니다.
 """
 
 import asyncio
@@ -10,14 +10,13 @@ from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
 
 from config import (
     FASTAPI_HOST, FASTAPI_PORT,
-    SESSION_DIR, STATIC_DIR, TEMPLATES_DIR,
+    SESSION_DIR, DIST_DIR,
 )
 from session_manager import SessionManager
 
@@ -39,32 +38,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="SoCall", lifespan=lifespan)
 
-# 정적 파일 (css, js)
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
-templates = Jinja2Templates(directory=TEMPLATES_DIR)
-
 # WebSocket 연결 저장 (session_id → set of websockets)
 _ws_connections: dict[str, set[WebSocket]] = {}
-
-
-# ──────────────────────────────────────────────
-# 페이지
-# ──────────────────────────────────────────────
-
-@app.get("/", response_class=HTMLResponse)
-async def upload_page(request: Request):
-    """업로드/설정 페이지"""
-    return templates.TemplateResponse(request, "upload.html")
-
-
-@app.get("/call/{session_id}", response_class=HTMLResponse)
-async def call_page(request: Request, session_id: str):
-    """영상통화 페이지"""
-    session = manager.get_session(session_id)
-    if session is None:
-        return HTMLResponse("<h1>세션을 찾을 수 없습니다</h1>", status_code=404)
-    return templates.TemplateResponse(request, "call.html", {"session_id": session_id})
 
 
 # ──────────────────────────────────────────────
@@ -211,6 +186,8 @@ async def _monitor_job(session_id: str, job_id: str):
                 msg["video_url"] = f"/media/{session_id}/{job.video_filename}"
                 msg["audio_url"] = f"/media/{session_id}/{job.audio_filename}"
                 msg["response_text"] = job.response_text
+                if job.llm_provider:  # FR-22 상태 뱃지용. 키는 절대 미포함.
+                    msg["llm_provider"] = job.llm_provider
             else:
                 msg["error"] = job.error
 
@@ -220,6 +197,46 @@ async def _monitor_job(session_id: str, job_id: str):
                 except Exception:
                     _ws_connections[session_id].discard(ws)
             break
+
+
+# ──────────────────────────────────────────────
+# React SPA 서빙 (frontend/dist)
+#
+# 주의: 위의 /api·/media·/ws 라우트가 먼저 등록되어 우선권을 가진다.
+# 아래 /assets 마운트와 catch-all 폴백은 그 다음에 등록되어야 한다.
+# ──────────────────────────────────────────────
+
+# 해시된 빌드 에셋 (js/css). dist가 빌드된 경우에만 마운트.
+_assets_dir = os.path.join(DIST_DIR, "assets")
+if os.path.isdir(_assets_dir):
+    app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
+
+
+@app.get("/{full_path:path}")
+async def spa_fallback(full_path: str):
+    """React SPA 서빙 + 딥링크 폴백.
+
+    실제 파일(favicon 등)이 dist에 있으면 그대로 반환하고,
+    없으면 index.html 을 반환해 클라이언트 라우터가 /call/<id> 등을 처리한다.
+    """
+    index_path = os.path.join(DIST_DIR, "index.html")
+    if not os.path.exists(index_path):
+        return JSONResponse(
+            {"error": "Frontend not built. Run: cd frontend && npm install && npm run build"},
+            status_code=503,
+        )
+
+    candidate = os.path.normpath(os.path.join(DIST_DIR, full_path))
+    # 경로 탈출 방지: DIST_DIR 내부 경로만 허용 (형제 디렉터리 prefix 오통과 차단).
+    # commonpath 는 다른 드라이브(Windows) 경로에서 ValueError → 탈출로 간주.
+    try:
+        within_dist = os.path.commonpath([DIST_DIR, candidate]) == DIST_DIR
+    except ValueError:
+        within_dist = False
+    if full_path and within_dist and os.path.isfile(candidate):
+        return FileResponse(candidate)
+
+    return FileResponse(index_path)
 
 
 # ──────────────────────────────────────────────

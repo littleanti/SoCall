@@ -13,10 +13,6 @@ SADTALKER_DIR = os.path.join(REPO_ROOT, "SadTalker")
 SADTALKER_CHECKPOINT_DIR = os.path.join(SADTALKER_DIR, "checkpoints")
 SADTALKER_RESULT_DIR = os.path.join(OUTPUT_DIR, "results")
 
-# 템플릿 / 정적 파일 (소스 옆 자원 — backend/ 기준)
-TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
-STATIC_DIR = os.path.join(BASE_DIR, "static")
-
 # === FastAPI 설정 ===
 FASTAPI_HOST = "0.0.0.0"
 FASTAPI_PORT = 8000
@@ -46,5 +42,3 @@ NOISE_AMPLITUDE = 0.002
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(SESSION_DIR, exist_ok=True)
 os.makedirs(SADTALKER_RESULT_DIR, exist_ok=True)
-os.makedirs(TEMPLATES_DIR, exist_ok=True)
-os.makedirs(STATIC_DIR, exist_ok=True)
