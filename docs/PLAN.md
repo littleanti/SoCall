@@ -1,0 +1,170 @@
+# PLAN — SoCall 리팩토링 실행 계획 (하이브리드 LLM + 모바일 React)
+
+> 문서 버전: 1.0 · 작성일: 2026-06-08 · 기준: PRD 1.0 / TRD 1.0 / WIREFRAMES 1.0
+>
+> 체크박스 규칙: `[x]` = **현재 코드에 이미 구현됨**(추적용), `[ ]` = 이번 리팩토링에서 신규/변경.
+> 결정 사항: LLM = **Gemini 기본 + Ollama 폴백 병존(서버사이드)**, UI = **persora풍 모바일 React SPA**.
+
+## 1. 목표 디렉터리 구조
+
+> 백엔드 소스를 `backend/`로, 프론트엔드를 `frontend/`로 분리한다. 무거운 vendored/생성 디렉터리(`SadTalker/`·`gfpgan/`·`output/`)와 `assets/`는 **repo 루트에 그대로 둔다**(gitignore 대상이거나 공용 입력). `config.py`가 `BASE_DIR`(=backend) 대신 `REPO_ROOT`로 이들을 가리킨다(TRD §3.1).
+
+```
+SoCall/
+├── docs/
+│   ├── PRD.md
+│   ├── TRD.md
+│   ├── WIREFRAMES.md
+│   └── PLAN.md
+├── backend/                # [신규 구조] Python 앱 (기존 루트 소스 이동)
+│   ├── config.py           # [이동+변경] BASE_DIR/REPO_ROOT 경로, GEMINI/OLLAMA 모델, 키 헬프URL, DIST_DIR
+│   ├── pipeline.py         # [이동+변경] 전역 _llm 제거, generate_response(api_key=) 하이브리드 라우팅
+│   ├── session_manager.py  # [이동+변경] Session.api_key 필드, _run_pipeline 전달
+│   ├── server.py           # [이동+변경] /api/session api_key=Form, dist 서빙 + SPA 폴백, Jinja 라우트 retire
+│   ├── requirements.txt    # [이동+변경] langchain-ollama 유지(폴백) + langchain-google-genai 추가
+│   └── (한시 유지) templates/, static/   # React 안정화 후 retire (롤백 대비 마지막에 제거)
+├── frontend/               # [신규] React + Vite + Tailwind
+│   ├── index.html
+│   ├── package.json
+│   ├── vite.config.ts      # base:'/', dev proxy(/api,/media,/ws→:8000)
+│   ├── tsconfig.json
+│   ├── tailwind.config.js
+│   ├── postcss.config.js
+│   ├── dist/               # 빌드 산출물(FastAPI가 서빙) — gitignore, 배포 시 항상 빌드
+│   └── src/
+│       ├── main.tsx
+│       ├── App.tsx
+│       ├── index.css
+│       ├── lib/{api.ts, ws.ts, keyStore.ts, config.ts}
+│       ├── components/{Toast.tsx, KeyInput.tsx}
+│       └── routes/{SetupPage.tsx, CallPage.tsx}
+├── .gitignore              # [변경] frontend/node_modules + frontend/dist 제외(커밋 안 함)
+├── assets/                 # [루트 유지] 샘플 입력(테스트용)
+├── SadTalker/              # [루트 유지] vendored, gitignore
+├── gfpgan/                 # [루트 유지] vendored, gitignore
+├── output/                 # [루트 유지] 생성물, gitignore
+└── .venv/                  # [루트 유지]
+```
+
+> 경로 함의: `backend/config.py`에서 `BASE_DIR = dirname(__file__)`(=`backend/`), `REPO_ROOT = dirname(BASE_DIR)`(=repo 루트). 소스 옆 자원(`templates/`·`static/`)은 `BASE_DIR` 기준, vendored/생성 자원(`SadTalker/`·`gfpgan/`·`output/`)과 `frontend/dist`는 `REPO_ROOT` 기준으로 해석한다. 이로써 무거운 디렉터리를 물리적으로 옮기지 않고도 소스만 정리된다.
+
+## 2. 현재 구현 현황 (추적용 — 모두 완료됨)
+
+> 리팩토링이 보존해야 할 기존 자산. 변경 대상이 아니면 그대로 유지.
+
+### 백엔드 파이프라인
+- [x] FastAPI 서버 + 업로드/통화 페이지 + REST API + WebSocket *(server.py)*
+- [x] 세션 생성·파일 저장·TTL 정리 *(session_manager.SessionManager)*
+- [x] GPU 작업 직렬화 ThreadPoolExecutor(max_workers=1) *(session_manager.py:55)*
+- [x] 페르소나 구성(정적 프롬프트) *(pipeline.build_persona)*
+- [x] LLM 응답 생성 — Ollama qwen3:4b *(pipeline.generate_response, get_llm)*
+- [x] TTS 음성 클로닝 — XTTS v2 + 화자 임베딩 캐시 *(pipeline.synthesize_voice, get_speaker_latents)*
+- [x] SadTalker 토킹헤드 영상 + 소스 이미지 캐시 *(pipeline.animate_avatar, get_sadtalker_models)*
+- [x] idle 영상 생성(무음 wav 구동) *(pipeline.generate_idle_videos)*
+- [x] LLM→TTS→SadTalker 단일 작업 파이프라인 + 상태 관리 *(session_manager._run_pipeline)*
+- [x] 미디어 파일 서빙(mp4/wav) *(server.py /media)*
+- [x] WebSocket 작업완료 알림 + 폴링용 status API *(server.py /ws, /api/status)*
+- [x] PyTorch 2.11+ / torchaudio 호환 패치 *(pipeline.py:16-32)*
+
+### 프론트엔드 (현재 Jinja2 + 바닐라 JS — React로 이식 예정)
+- [x] 업로드 폼 + 사진 미리보기 + 로딩 상태 *(templates/upload.html)*
+- [x] 통화 화면 레이아웃(전면 영상 + 입력 + 대화) *(templates/call.html)*
+- [x] 영상 상태머신 LOADING→IDLE⇄WAITING→PLAYING *(static/call.js)*
+- [x] idle 더블 버퍼링 순환 *(call.js playNextIdle/swapToStandby)*
+- [x] Web Audio 제스처 unlock + 음성 동기 재생 *(call.js ensureAudioContext/playAudioFromUrl)*
+- [x] WebSocket 연결 + keepalive + 재연결 + 폴링 폴백 *(call.js connectWebSocket/pollJobStatus)*
+- [x] 대화 기록 표시/로드 *(call.js appendMessage/loadHistory)*
+
+## 3. 작업 분해 & 의존성 (Phases)
+
+### Phase 0 — 의존성 사전 검증 (선행 필수, 차단 조건) ✅ 완료(2026-06-09)
+- [x] 0a. 기존 `.venv` baseline 확인(`pip check`) — 기존 `tts 0.22.0`의 numpy==1.22.0 경고 1건(무관·양성)만 존재. *(별도 venv 풀설치 대신 작동 중 .venv 보존 위해 dry-run 방식 채택)*
+- [x] 0b. **`langchain-google-genai`** dry-run 검증(`pip install --dry-run`, .venv 미변경)
+- [x] 0c. 검증 결과: `numpy 1.26.4(<2.0.0 유지)`·`transformers 4.36.2 그대로`, `protobuf/grpcio 미변경`(google-genai가 REST/httpx 경로). 유일한 공유 변경은 `langchain-core 1.2.23→1.4.1`인데 langchain 1.2.13·langchain-ollama 1.0.1 요구 범위 내 → 호환
+- [x] 0d. 충돌 없음 → 차선책 불필요. **결론: langchain-google-genai 채택 진행 가능(safe-with-caveats)**
+- **출구 조건 충족**: 핀 고정 스택 안전, 네이티브 ABI 위험 없음.
+- ⚠️ Phase 1 권고: requirements에 **버전 핀**(`langchain-google-genai==4.2.4`, `langchain-core==1.4.1`), 실제 설치는 임시 venv에서 Ollama LCEL 체인 스모크 테스트 후 적용(현 .venv 보존).
+
+### Phase 0.5 — 백엔드 폴더 재구성 (frontend/와 대칭) ✅ 완료(2026-06-09, 미커밋)
+- [x] 0.5a. `backend/` 생성 후 `git mv`로 11개 파일 이동(config/pipeline/session_manager/server.py + requirements.txt + templates/ + static/) — 전부 R100 rename으로 히스토리 보존
+- [x] 0.5b. `backend/config.py`: `REPO_ROOT` 추가, `OUTPUT_DIR`/`SESSION_DIR`/`SADTALKER_DIR`(+파생 CHECKPOINT/RESULT)를 `REPO_ROOT` 기준으로 변경, `TEMPLATES_DIR`/`STATIC_DIR`는 `BASE_DIR`(backend) 유지. LLM 상수 등 그 외 무변경
+- [x] 0.5c. 참조 갱신: README.md(구조·실행명령·표·다이어그램), AGENTS.md(Key Files·Subdirectories·경로 규칙), `.claude/settings.local.json`(`backend/server.py`). `.gitignore`·docs/ 변경 불필요
+- [x] 0.5d. 정적 검증 완료: `git status` rename 확인, config 경로 해석 검증(vendored→REPO_ROOT / 소스옆→backend/), 디렉터리 존재 확인, `py_compile` 4개 모듈 OK, `import config` 정상. *(torch/TTS 전체 로드·GPU 통화 실행은 모델 가중치 필요로 미실행 — 정적 검증까지)*
+- **출구 조건 충족**: 소스가 `backend/`로 정리되고 경로/임포트가 의도대로 해석됨. 변경은 **미커밋**(사용자 요청 시 커밋).
+
+### Phase 1 — 백엔드 하이브리드 LLM 스왑 (Phase 0, 0.5 이후)
+- [ ] 1a. `backend/config.py`: `GEMINI_MODEL="gemini-3.1-flash-lite"`/`OLLAMA_MODEL`/`GEMINI_API_KEY_HELP_URL`/`GEMINI_THINKING_BUDGET`/`DIST_DIR`(=`REPO_ROOT/frontend/dist`) 추가
+- [ ] 1b. `pipeline.py`: 전역 `_llm` 싱글톤 제거(키 교차유출 방지), `get_ollama_llm()`(무키 싱글톤) + `build_gemini_llm(api_key)`(`ChatGoogleGenerativeAI`, 호출마다 생성) 분리
+- [ ] 1c. `pipeline.py`: `generate_response(..., api_key=)` 하이브리드 라우팅 + persora식 에러 분류기 이식 + 폴백 로직 + thinking_budget 적용
+- [ ] 1d. `session_manager.py`: `Session.api_key` 필드(in-memory 전용), `create_session(api_key=)`, `_run_pipeline`에서 `session.api_key` 전달 + `job.llm_provider` 기록
+- [ ] 1e. `server.py`: `/api/session`에 `api_key: str | None = Form(None)` 추가하여 forward, `/api/status`에 `llm_provider` 선택 포함
+- [ ] 1f. `requirements.txt`: `langchain-google-genai` 추가, langchain-ollama 유지(폴백)
+- [ ] 1g. **빠른 검증**: 기존 Jinja `upload.html`에 키 입력 임시 추가 → 키 있음/없음/잘못된키 3경로 end-to-end 동작 확인
+- **출구 조건**: React 없이도 하이브리드 LLM이 동작·폴백·에러처리 검증 완료.
+
+### Phase 2 — React 프론트 툴체인 + 설정 화면
+- [ ] 2a. `frontend/` 생성: package.json, vite.config.ts(base:'/', proxy), tsconfig, tailwind/postcss config, index.html(모바일 meta)
+- [ ] 2b. `src/main.tsx`, `src/App.tsx`(헤더 + 라우트, 4탭/게이트 미채택), `src/index.css`(persora 토큰)
+- [ ] 2c. `lib/api.ts`(fetch 래퍼), `lib/keyStore.ts`(키 localStorage 저장/읽기/삭제), `lib/config.ts`(`API_KEY_STORAGE_KEY` 등), `components/Toast.tsx`
+- [ ] 2d. `routes/SetupPage.tsx`: upload.html 이식(FormData multipart + 사진 미리보기 + 로딩 버튼) + `components/KeyInput.tsx`(선택 입력 + 안내 + 발급 링크 + 마운트 시 localStorage prefill·변경 시 저장)
+- **출구 조건**: 설정 화면에서 세션 생성 → /call/:id 이동 동작.
+
+### Phase 3 — React 통화 화면 (상태머신 이식)
+- [ ] 3a. `lib/ws.ts`: WebSocket(ws/wss 스위치, keepalive, 재연결) 캡슐화
+- [ ] 3b. `routes/CallPage.tsx`: 비디오 3개 useRef, idle 더블 버퍼 스왑, blob URL 생성/revoke
+- [ ] 3c. AudioContext 제스처 unlock(전송 핸들러 내 동기), 응답 영상 muted 재생 + Web Audio 음성 동기
+- [ ] 3d. WS job_complete 처리 + 폴링 폴백, 단일 useEffect cleanup(ws/interval/blob/audio), StrictMode idempotent
+- [ ] 3e. 대화 기록 표시/로드, LLM 모드 상태 표시(FR-22)
+- **출구 조건**: 통화 전 플로우가 React에서 기존과 동등하게 동작.
+
+### Phase 4 — 서빙 통합 + 정리
+- [ ] 4a. `server.py`: StaticFiles로 `frontend/dist/` 서빙 + SPA 폴백(/api·/media·/ws를 먼저 등록)
+- [ ] 4b. 기존 Jinja `TemplateResponse` 라우트 retire, `templates/`·`static/`(call.js 등) 제거
+- [ ] 4c. `.gitignore`: `frontend/node_modules` + `frontend/dist`(커밋하지 않음 — 배포 시 항상 빌드)
+- [ ] 4d. README.md / AGENTS.md 갱신: 하이브리드 LLM, 2-step 빌드(`npm run build` → `python server.py`), Node 요구 명시
+
+### Phase 5 — 검증 + 리뷰 루프 (별도 레인)
+- [ ] 5a. 백엔드 4경로 수동 검증(키 有→Gemini / 키 無→Ollama / Gemini 실패→폴백 / 잘못된 키→친절 오류)
+- [ ] 5b. 모바일(iOS Safari/Chrome) 자동재생·오디오 unlock 검증
+- [ ] 5c. 딥링크(/call/:id 새로고침), WS 중복 연결 없음 검증
+- [ ] 5d. `tsc --noEmit` 0 에러 + `vite build` 성공
+- [ ] 5e. 키 비유출 검증(로그/응답/디스크에 키·대화 원문 미노출)
+- [ ] 5f. code-review / verifier 패스(별도 컨텍스트)
+- [ ] 5g. 커밋
+
+### Phase 6 — 음성 인식 화상 대화 모드 (future, 이번 범위 외)
+> 텍스트 입력을 음성으로 대체하여 실제 통화처럼 핸즈프리 대화. 기존 파이프라인(LLM→TTS→SadTalker)을 재사용하고 입력단(STT)과 통화 루프만 추가. 상세: PRD §4.7, TRD §11, WIREFRAMES §3b.
+- [ ] 6a. STT 방식 결정: 브라우저 Web Speech API(A) vs 서버 Whisper(B) vs 클라우드 STT(C) — 플랫폼·프라이버시·GPU 부하 기준(기본 검토안: B)
+- [ ] 6b. (방식 B 선택 시) `backend/`에 STT 단계 추가: `POST /api/transcribe` 또는 WS 스트리밍, GPU 직렬화 정책 재검토(STT를 LLM 큐와 분리)
+- [ ] 6c. 프론트 `CallPage`: 음성/텍스트 모드 토글, `getUserMedia`/`MediaRecorder` 오디오 캡처, VAD(발화 종료 감지), 마이크 권한 UX
+- [ ] 6d. 상태머신 확장: `IDLE→LISTENING→WAITING→PLAYING→LISTENING` 연속 루프, barge-in 정책(half-duplex)
+- [ ] 6e. 라이브 자막(선택), 마이크 펄스/파형 시각화, 고령 사용자 친화 안내
+- [ ] 6f. 검증: iOS Safari getUserMedia/권한, 에코/하울링, STT 정확도(한국어), GPU 경합 지연
+- **출구 조건**: 음성으로 핸즈프리 통화가 텍스트 모드와 동등한 품질로 동작.
+
+## 4. 검증 기준 (PRD Acceptance 매핑)
+- A1/A2 LLM 분기: 키 有→Gemini, 키 無→Ollama 응답 + 상태 표시 *(Phase 5a)*
+- A3 폴백/에러: 망 단절·잘못된 키 → 폴백 또는 친절 메시지, 스택트레이스 미노출 *(Phase 5a)*
+- A4 모바일 재생: 자동재생 + 제스처 후 음성 *(Phase 5b)*
+- A5 딥링크/WS: /call/:id 새로고침, 중복 연결 없음 *(Phase 5c)*
+- A6 빌드/서빙: build + FastAPI dist 서빙 동일 출처 *(Phase 4a, 5d)*
+- A7 키 비유출: 로그/응답/디스크 점검 *(Phase 5e)*
+
+## 5. 롤백 / 안전장치
+- 리팩토링은 **신규 파일 추가 중심**(frontend/). 레거시(templates/, static/) 제거는 **Phase 4 마지막**에 일괄(되돌리기 쉬움).
+- LLM 모델명·키 헬프URL·DIST_DIR은 `config.py` 단일 출처.
+- LLM 호출은 `pipeline.generate_response` 한 곳에 캡슐화 → 제공자 교체 용이.
+- Phase 1g(Jinja에 키 임시 추가)로 백엔드를 React 전에 독립 검증 → 위험 분리.
+
+## 6. 위험 & 대응 (요약, 상세는 PRD §8)
+- 의존성 충돌(R3): Phase 0 게이트가 모든 코드 작업의 선행 조건.
+- 키 교차유출(R1): 전역 _llm 제거 + Gemini 호출마다 생성.
+- 민감정보/오프라인(R2): Ollama 폴백 병존 + 전송 고지.
+- 모바일 autoplay/StrictMode(R5/R6): 제스처 unlock 보존 + useRef/cleanup.
+- 라우트 충돌(R7): /api·/ws·/media를 SPA 폴백보다 먼저 등록.
+
+## 7. 결정 사항 (확정 완료)
+- [x] LLM 어댑터: **`langchain-google-genai`** (기존 체인 재사용). Phase 0에서 의존성 호환만 검증.
+- [x] Gemini 모델: **`gemini-3.1-flash-lite`**
+- [x] 키 클라이언트 영속화: **localStorage 저장**(재방문 재사용, persora settingsRepo 패턴)
+- [x] `frontend/dist`: **git 커밋하지 않음**(.gitignore) — 배포 시 항상 `npm run build`

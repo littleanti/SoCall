@@ -1,0 +1,362 @@
+# TRD — SoCall (하이브리드 LLM + 모바일 React 아키텍처)
+
+> 문서 버전: 1.0 · 작성일: 2026-06-08 · 기준: PRD 1.0
+
+## 1. 아키텍처 개요
+
+persora를 "복제"하지 않고, 검증된 **하이브리드 단일 인스턴스** 구조를 채택한다. 백엔드 FastAPI는 stateful 그대로 유지하고, **LLM 제공자(Gemini/Ollama)와 UI 계층**만 교체한다.
+
+```
+┌──────────────── 사용자 브라우저 (모바일 React SPA) ────────────────┐
+│  index.html (#root)                                                 │
+│     └ src/main.tsx → src/App.tsx (React Router, 앱 셸)             │
+│        ├ routes/SetupPage.tsx   (사진·음성·대화·[Gemini 키] 업로드) │
+│        └ routes/CallPage.tsx    (영상 상태머신 + 메시지 전송)       │
+│        └ lib/api.ts (fetch 래퍼), lib/ws.ts, components/* (Toast 등)│
+└───────────────┬──────────────────────────────────────────────────┘
+                │ same-origin: REST(JSON/multipart) + WebSocket
+                ▼
+┌──────────── FastAPI 서버 backend/ (stateful, 단일 GPU) ────────────┐
+│  backend/server.py                                                  │
+│   ├ StaticFiles(dist/, html=True)  ← React 빌드 산출물 서빙(prod)  │
+│   ├ POST /api/session  (photo, audio, chat_history, api_key)        │
+│   ├ POST /api/message  · GET /api/status · /api/idle · /api/history │
+│   ├ GET  /media/{sid}/{file}  (mp4/wav)                             │
+│   └ WS   /ws/{sid}     (작업완료 알림)                              │
+│                                                                     │
+│  backend/session_manager.py — SessionManager (싱글톤)               │
+│   ├ Session{ ..., api_key(in-memory only) }                         │
+│   ├ ThreadPoolExecutor(max_workers=1)  ← GPU 직렬화                 │
+│   └ _run_pipeline: generate_response → synthesize_voice → animate   │
+│                                                                     │
+│  backend/pipeline.py — UI/제공자 독립 파이프라인                    │
+│   ├ generate_response(text, persona, history, api_key)              │
+│   │    └ LLM 라우팅: api_key 有→Gemini, 실패/無→Ollama 폴백        │
+│   ├ synthesize_voice (XTTS v2, GPU)   ← 무변경                      │
+│   └ animate_avatar   (SadTalker, GPU) ← 무변경                      │
+└───────────────┬──────────────────────────────────────────────────┘
+                │ HTTPS (Gemini 사용 시, 사용자 키)
+                ▼
+        generativelanguage.googleapis.com (Gemini)
+                  ↑ 폴백 ↓
+        로컬 Ollama (qwen3:4b) — 망 단절·키 미입력 시
+```
+
+- **연산 평면**: TTS·SadTalker는 서버 GPU 전용(브라우저 이동 불가). LLM도 서버사이드 호출(파이프라인 원자성 보존).
+- **데이터 평면**: 세션·대화 기록·미디어는 서버(in-memory + 디스크). persora의 IndexedDB 모델은 채택 불가.
+- **서버 평면**: FastAPI가 API/WS + React `dist/` 정적 서빙을 모두 담당(동일 출처 → CORS 불필요).
+
+## 2. 기술 스택
+
+| 구분 | 현재 | 변경 후 |
+|------|------|---------|
+| 백엔드 | FastAPI + Uvicorn | **유지** |
+| 세션/작업 | SessionManager + ThreadPoolExecutor(1) | **유지** (+ api_key 필드) |
+| LLM | langchain-ollama (qwen3:4b) | **Gemini 기본 + Ollama 폴백** (서버사이드) |
+| LLM SDK | langchain-ollama, langchain-core | `langchain-google-genai`(체인 재사용) + langchain-ollama(폴백) |
+| TTS | Coqui TTS xtts_v2 | **유지** |
+| 토킹헤드 | SadTalker | **유지** |
+| 프론트 | Jinja2 + 바닐라 JS | **React 18 + TS + Vite + Tailwind** |
+| 프론트 상태 | DOM 전역 변수 | React hooks(useRef/useState/useEffect) |
+| 서빙 | Jinja TemplateResponse | FastAPI StaticFiles(dist/) + SPA 폴백 |
+
+> 핀 고정 제약: `numpy<2.0.0`, `transformers==4.36.2`. 새 LLM 의존성은 이를 건드리면 안 된다(§8 참조).
+
+## 3. 백엔드 변경 설계 (인터페이스 계약)
+
+> 아래 시그니처가 작업 계약이다. 변경 시 본 문서를 먼저 갱신한다.
+
+### 3.1 `backend/config.py`
+
+> 백엔드 소스는 `backend/`에 있다. `BASE_DIR`는 `backend/`, `REPO_ROOT`는 그 상위(repo 루트)다. vendored/생성 자원과 `frontend/dist`는 `REPO_ROOT` 기준, 소스 옆 자원(`templates`/`static`)은 `BASE_DIR` 기준으로 해석한다.
+
+```python
+import os
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))   # .../SoCall/backend
+REPO_ROOT = os.path.dirname(BASE_DIR)                    # .../SoCall
+
+# vendored/생성 자원은 루트 유지 (물리 이동 없음)
+SADTALKER_DIR = os.path.join(REPO_ROOT, "SadTalker")
+SADTALKER_CHECKPOINT_DIR = os.path.join(SADTALKER_DIR, "checkpoints")
+OUTPUT_DIR = os.path.join(REPO_ROOT, "output")
+SESSION_DIR = os.path.join(OUTPUT_DIR, "sessions")
+SADTALKER_RESULT_DIR = os.path.join(OUTPUT_DIR, "results")
+# 소스 옆 자원(React 안정화 후 retire)
+TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+
+# === LLM 설정 (하이브리드) ===
+GEMINI_MODEL = "gemini-3.1-flash-lite" # 기본 제공자 (확정, persora와 동일)
+OLLAMA_MODEL = "qwen3:4b"              # 폴백 제공자 (기존 LLM_MODEL)
+LLM_TEMPERATURE = 0.7                  # 기존 유지
+GEMINI_API_KEY_HELP_URL = "https://aistudio.google.com/app/apikey"
+GEMINI_THINKING_BUDGET = 0             # gemini-* 지연 단축 (라이브러리 지원 확인 후)
+# 프론트 빌드 산출물 (REPO_ROOT 기준 — frontend는 backend의 형제)
+DIST_DIR = os.path.join(REPO_ROOT, "frontend", "dist")
+```
+- 기존 `LLM_MODEL = "qwen3:4b"` 는 `OLLAMA_MODEL` 로 의미를 명확히 한다.
+
+### 3.2 `backend/pipeline.py`
+```python
+# 제거: 전역 _llm 싱글톤 (pipeline.py:113-121) — 키 교차 유출 방지
+# 변경: get_llm 을 제공자별로 분리
+
+def get_ollama_llm():
+    """폴백 LLM. 키가 없으므로 무키 싱글톤 캐시 가능."""
+    # 기존 ChatOllama 싱글톤 로직 유지 (OLLAMA_MODEL 사용)
+
+def build_gemini_llm(api_key: str):
+    """세션 키로 Gemini 클라이언트 생성 (호출마다 생성, 싱글톤 금지)."""
+    # 확정 어댑터: langchain-google-genai
+    #   ChatGoogleGenerativeAI(
+    #       model=GEMINI_MODEL,                    # "gemini-3.1-flash-lite"
+    #       google_api_key=api_key,
+    #       temperature=LLM_TEMPERATURE,
+    #       # thinking_budget 파라미터명·지원 여부는 라이브러리 문서로 확인 후 적용
+    #   )
+    # 이 객체를 기존 ChatPromptTemplate | llm | StrOutputParser 체인에 그대로 끼움.
+
+def generate_response(
+    user_text: str,
+    persona_prompt: str,
+    conversation_history: list[dict] | None = None,
+    api_key: str | None = None,          # ← 신규 파라미터
+) -> tuple[str, str]:                     # (응답텍스트, 사용제공자 "gemini"|"ollama")
+    """
+    LLM 라우팅:
+      - api_key 있음 → Gemini 시도
+          - 인증/네트워크/타임아웃/할당량 오류 → Ollama 폴백(가능 시)
+      - api_key 없음 → Ollama
+    기존 ChatPromptTemplate | llm | StrOutputParser 체인은 제공자 객체만 교체해 재사용.
+    """
+```
+- `build_persona`(pipeline.py:160-171)는 정적 f-string이므로 **무변경**.
+- 에러 분류기(persora `gemini.ts:124-176` 이식): auth(400/403)/network/timeout/429/5xx 판별 → 폴백 트리거 또는 친절 메시지.
+- 키·프롬프트·응답을 로그에 남기지 않는다.
+
+### 3.3 `backend/session_manager.py`
+```python
+@dataclass
+class Session:
+    # ... 기존 필드 ...
+    api_key: str | None = None           # ← 신규, in-memory 전용 (디스크/로그 금지)
+
+@dataclass
+class Job:
+    # ... 기존 필드 ...
+    llm_provider: str | None = None      # ← "gemini" | "ollama" (상태 표시용, 선택)
+
+def create_session(self, source_image_data, ref_audio_data, chat_history,
+                   api_key: str | None = None) -> Session:   # ← api_key 추가
+    # 파일 저장 시 api_key 는 절대 디스크에 기록하지 않음
+
+def _run_pipeline(self, session, job, user_text):
+    # generate_response(..., api_key=session.api_key) 호출
+    # 반환된 provider 를 job.llm_provider 에 기록
+```
+- `ThreadPoolExecutor(max_workers=1)`(session_manager.py:55) **유지** — Gemini는 블로킹 HTTP 호출이라 이 스레드 안에서 그대로 동작.
+- `conversation_history`는 서버사이드 Session에 그대로 유지(브라우저로 이동 금지).
+- TTL 정리(`cleanup_expired`) 시 api_key 도 함께 폐기(Session pop으로 자동).
+
+### 3.4 `backend/server.py`
+```python
+@app.post("/api/session")
+async def create_session(
+    photo: UploadFile = File(...),
+    audio: UploadFile = File(...),
+    chat_history: str = Form(...),
+    api_key: str | None = Form(None),    # ← 신규 (선택 입력)
+):
+    session = manager.create_session(photo_data, audio_data, chat_history, api_key=api_key)
+    ...
+
+# 정적 서빙 (prod): React dist
+# 주의: /api, /media, /ws 라우트를 SPA 폴백보다 먼저 등록
+app.mount("/assets", StaticFiles(directory=os.path.join(DIST_DIR, "assets")), name="assets")
+
+@app.get("/{full_path:path}")            # SPA 폴백 (맨 마지막)
+async def spa_fallback(full_path: str):
+    return FileResponse(os.path.join(DIST_DIR, "index.html"))
+```
+- 기존 Jinja `TemplateResponse` 라우트(`/`, `/call/{session_id}`)는 React SPA 라우팅으로 대체되므로 retire.
+- `/api/status` 응답에 `llm_provider` 를 선택적으로 포함(상태 표시).
+- **CORS 미들웨어**: 프로덕션 동일 출처면 불필요. 개발 시 Vite proxy 사용 시에도 불필요(§6).
+
+## 4. LLM 하이브리드 라우팅 상세
+
+```
+generate_response(text, persona, history, api_key)
+│
+├─ api_key 존재?
+│   ├─ 예 → build_gemini_llm(api_key) 로 호출
+│   │        ├─ 성공 → (응답, "gemini")
+│   │        └─ 실패 분류:
+│   │             ├─ 인증(400/403)        → 폴백 가능하면 Ollama, 아니면 친절 오류
+│   │             ├─ 네트워크/타임아웃     → Ollama 폴백
+│   │             ├─ 할당량(429)          → Ollama 폴백
+│   │             └─ 기타 5xx             → Ollama 폴백
+│   └─ 아니오 → get_ollama_llm() 로 호출 → (응답, "ollama")
+│
+└─ Ollama 도 불가(미설치/미기동)하고 Gemini 도 실패 → AvatarError 유사 LLMError 발생
+     → _run_pipeline 이 job.error 로 기록 → /api/status 로 친절 메시지 전달
+```
+- 폴백 여부·발생 시점을 `job.llm_provider`(또는 별도 플래그)로 표시해 프론트가 "로컬 모드로 전환됨"을 안내.
+- thinking budget: gemini-* 모델만 `thinking_budget=0` 적용(라이브러리 파라미터명 문서 확인 후). gemma 계열은 적용 금지(400).
+
+## 5. 프론트엔드(React) 모듈 설계
+
+> 기준 외형은 persora의 React/Tailwind 셸. SoCall 고유 화면(2개)만 별도 구현.
+
+### 5.1 디렉터리 (신규 `frontend/`)
+```
+frontend/
+├── index.html              # #root + 모바일 viewport/web-app meta
+├── package.json            # react, react-dom, react-router-dom, vite, @vitejs/plugin-react, tailwindcss, postcss, autoprefixer
+├── vite.config.ts          # base:'/', dev server.proxy(/api,/media,/ws → :8000), build.outDir 'dist'
+├── tsconfig.json
+├── tailwind.config.js      # content: ./src/**/*.{ts,tsx}
+├── postcss.config.js
+└── src/
+    ├── main.tsx            # BrowserRouter + App
+    ├── App.tsx             # 앱 셸(헤더 + 라우트), 4탭 네비 미채택
+    ├── index.css           # Tailwind base + persora 공용 유틸
+    ├── lib/
+    │   ├── api.ts          # fetch 래퍼: createSession/sendMessage/getStatus/getIdle/getHistory
+    │   ├── ws.ts           # WebSocket 연결(ws/wss 스위치, keepalive, 재연결)
+    │   ├── keyStore.ts     # Gemini 키 localStorage 저장/읽기/삭제 (persora settingsRepo 패턴)
+    │   └── config.ts       # GEMINI_API_KEY_HELP_URL, API_KEY_STORAGE_KEY 등 프론트 상수
+    ├── components/
+    │   ├── Toast.tsx       # persora 토스트 패턴
+    │   └── KeyInput.tsx    # Gemini 키 입력(선택 입력 + 안내, 게이트 아님). 마운트 시 localStorage 값 prefill
+    └── routes/
+        ├── SetupPage.tsx   # upload.html 이식: FormData multipart POST(+ api_key)
+        └── CallPage.tsx    # call.js 상태머신 이식
+```
+
+### 5.2 `lib/api.ts` 계약
+```ts
+export async function createSession(form: FormData): Promise<{ session_id: string }>;
+export async function sendMessage(sessionId: string, text: string): Promise<{ job_id: string }>;
+export async function getStatus(sessionId: string, jobId: string): Promise<JobStatus>;
+export async function getIdle(sessionId: string): Promise<{ idle_videos: string[] }>;
+export async function getHistory(sessionId: string): Promise<{ messages: Msg[] }>;
+// FormData 전송 시 Content-Type 수동 지정 금지(브라우저가 multipart boundary 설정)
+```
+
+### 5.2b `lib/keyStore.ts` 계약 (Gemini 키 localStorage 영속화)
+```ts
+// persora settingsRepo 패턴 차용. 키는 클라이언트 편의용으로 localStorage에 보관하고,
+// 세션 생성 시 /api/session 으로 전송한다(서버는 in-memory로만 보관: DR-3).
+export function getApiKey(): string | null;     // localStorage.getItem(API_KEY_STORAGE_KEY)
+export function setApiKey(key: string): void;    // localStorage 저장
+export function clearApiKey(): void;             // localStorage 삭제
+```
+- `API_KEY_STORAGE_KEY`는 `lib/config.ts`에 정의(예: `'socall_gemini_key'`).
+- `KeyInput.tsx`는 마운트 시 `getApiKey()`로 prefill, 변경 시 `setApiKey()` 저장, 비우면 `clearApiKey()`.
+- 재방문 시 저장된 키가 자동으로 채워져 재입력 불필요(결정 사항).
+- ⚠️ localStorage는 JS 접근 가능하므로 XSS 시 노출 위험 → 사용자/LLM 출력은 React 텍스트 렌더링 유지(§9), Google Cloud에서 API 키 제한 권장 안내.
+
+### 5.3 핵심 변환 규칙 (기존 → React)
+| 기존 (call.js / upload.html) | React |
+|---|---|
+| `document.getElementById('video-...')` | `useRef<HTMLVideoElement>` |
+| 전역 `idleBlobs/activeBuf/standbyBuf` | `useRef`로 보관(렌더 비유발) |
+| `connectWebSocket()` + `keepaliveId` | `lib/ws.ts` + 단일 `useEffect` + cleanup |
+| `ensureAudioContext()` (제스처 내) | 전송 핸들러 onClick/onSubmit 안에서 동기 호출(useEffect 금지) |
+| `fetch('/api/session', {body: FormData})` | `api.createSession(formData)` → `navigate('/call/'+id)` |
+| `SESSION_ID = "{{ session_id }}"` (Jinja 주입) | `useParams()` 의 `:sessionId` |
+| `window.location.href='/'` (종료) | `navigate('/')` + cleanup |
+
+### 5.4 CallPage 상태머신 이식 주의
+- 비디오 3개(idle-a, idle-b, response)는 `useRef`로 관리, 더블 버퍼 스왑은 명령형 로직을 ref 기반으로 이식.
+- idle mp4를 blob으로 받아 object URL 생성 → cleanup에서 `URL.revokeObjectURL`.
+- AudioContext는 **전송 제스처 안에서 동기 unlock**(call.js:157 패턴 보존). useEffect mount에서 만들면 iOS 차단.
+- WS 연결은 idempotent하게(StrictMode 이중 마운트 시 중복 연결 방지), cleanup에서 `ws.close()` + `clearInterval`.
+- 폴링 폴백(WS 미연결 시) 유지.
+
+## 6. 배포 / 서버 / CORS
+- **프로덕션**: `npm run build` → `frontend/dist/` 를 FastAPI가 StaticFiles로 서빙. 동일 출처이므로 **CORS 미들웨어 불필요**.
+- **개발**: Vite dev server(HMR) + `server.proxy`로 `/api`,`/media`,`/ws` → `http://localhost:8000` 포워딩 → 동일 출처 유지 → CORS 불필요.
+- 라우트 등록 순서: StaticFiles(/assets, /media) + 모든 /api·/ws 라우트 → **그 다음** SPA catch-all. catch-all이 API/WS/미디어를 가로채지 않도록 prefix 제외.
+- 딥링크: `/call/<id>` 새로고침 시 SPA 폴백이 index.html을 반환하고 클라이언트 라우터가 처리.
+- **단일 인스턴스 전제**: `_ws_connections`(server.py:48)·`_sessions`(session_manager.py:52)·`max_workers=1`이 모두 in-memory/프로세스 로컬 → 다중 워커·로드밸런서 미도입.
+- **HTTPS**: 키 입력 활성화의 전제조건. 평문 LAN 배포 시 키 입력 비활성화 또는 명확한 경고(NFR-5).
+
+## 7. 빌드 & 실행
+```
+# 프론트 (frontend/)
+npm install
+npm run build          # tsc --noEmit + vite build → frontend/dist/
+npm run dev            # Vite HMR (proxy로 :8000 백엔드 연동)
+
+# 백엔드 (repo root에서 실행)
+pip install -r backend/requirements.txt
+python backend/server.py   # FastAPI + frontend/dist/ 서빙 (prod)
+```
+- 사전: CUDA GPU, `ollama serve`(폴백용 qwen3:4b pull), ffmpeg, SadTalker clone+checkpoints, Coqui TTS 설치.
+- Node(프론트)와 Python venv(백엔드) 툴체인을 **완전 분리**한다.
+
+## 8. 의존성 사전 검증 (착수 전 필수)
+
+> 검증 워크플로우가 지목한 **최우선 리스크**. transformers/numpy뿐 아니라 langchain-core·protobuf·grpcio·pydantic 충돌을 확인.
+
+1. 별도 임시 venv에서 현재 `requirements.txt` 설치 후 동작 확인(baseline).
+2. **확정 어댑터**: `langchain-google-genai` (기존 `ChatPromptTemplate|llm|StrOutputParser` 체인 재사용). 설치 후 `langchain-core` 버전 상승이 기존 체인을 깨지 않는지 집중 확인.
+3. 설치 후 `pip check` 및 다음 확인:
+   - `numpy < 2.0.0` 유지? `transformers == 4.36.2` 유지?
+   - `langchain-core` 상승분이 `langchain-ollama`(폴백)·기존 체인과 호환되는가?
+   - `protobuf`·`grpcio` 버전이 SadTalker/TTS native 의존성과 충돌하지 않는가?
+   - 기존 TTS 모델 로드 + SadTalker import가 여전히 성공하는가?
+4. 충돌이 해소 불가하면 **차선책**: raw `google-genai` SDK로 전환(langchain-core 압력 회피, 메시지 포맷팅 직접 구현) 또는 Gemini 호출을 별도 프로세스/HTTP로 격리. (기본 방침은 langchain-google-genai 유지)
+
+## 9. 보안 고려
+- 키 저장: in-memory Session 한정. 디스크(SESSION_DIR)·로그·API 응답 금지(DR-3).
+- 데이터 전송: Gemini 사용 시 대화 원문이 Google로 전송됨을 고지(DR-1). Ollama 폴백은 완전 로컬(DR-2).
+- 전송 구간: HTTPS 전제(NFR-5).
+- XSS: 사용자/LLM 출력은 React 텍스트 렌더링(자동 이스케이프). HTML 렌더링 추가 시 sanitizer 필요.
+- 로깅 가드: 키·대화·프롬프트 콘솔/서버 로그 출력 금지.
+
+## 10. 테스트 전략
+- 의존성 게이트(§8): 핀-테스트 통과가 모든 코드 작업의 선행 조건.
+- 백엔드: 키 있음→Gemini / 키 없음→Ollama / Gemini 실패→폴백 / 잘못된 키→친절 오류 4경로 수동 검증(assets/ 입력 사용).
+- 프론트: `tsc --noEmit` 무에러 + `vite build` 성공.
+- 통합: 모바일 자동재생·오디오 unlock, 딥링크, WS 중복 연결 없음, dist↔서버 동작.
+- 회귀: 자동 테스트 스위트 부재(AGENTS.md) → end-to-end 수동 검증.
+
+## 11. (future · Phase 6) 음성 인식 화상 대화 모드
+
+> 텍스트 입력을 음성으로 대체하여 실제 통화처럼 핸즈프리 대화. **이번 리팩토링 범위 외**의 향후 설계 스케치다. 기존 파이프라인(LLM→TTS→SadTalker)은 재사용하고, **입력단(STT)과 통화 루프**만 추가한다.
+
+### 11.1 대화 루프
+```
+[듣기] 사용자 발화 → STT(텍스트) → VAD로 발화 종료 감지
+   → POST /api/message (text)  ← 기존 경로 재사용
+   → LLM→TTS→SadTalker (기존 파이프라인)
+   → 응답 영상 재생
+   → 재생 종료 시 자동 [듣기]로 복귀  (연속 통화)
+```
+
+### 11.2 STT 방식 선택지 (Phase 6 착수 시 결정)
+| 방식 | 장점 | 단점 |
+|------|------|------|
+| **A. 브라우저 Web Speech API** (`SpeechRecognition`) | 서버 부하 0, 추가 의존성 없음, 저지연 | iOS Safari 지원 불안정, 인식 결과가 Google 등 브라우저 엔진 경유(프라이버시), 한국어 정확도 편차 |
+| **B. 서버사이드 Whisper** (faster-whisper 등) | 플랫폼 독립·일관, 한국어 양호, 오프라인 가능 | 추가 GPU 모델(메모리·`max_workers=1` 직렬화 경합), 오디오 업로드 지연 |
+| C. 클라우드 STT (Google/OpenAI) | 정확·간단 | 추가 키·비용·외부 전송, 복지 도메인 프라이버시 부담 |
+
+- 기본 검토안: 프라이버시·오프라인 일관성을 위해 **B(서버 Whisper)** 를 우선 검토하되, GPU 경합이 문제면 STT 전용 경량 모델 또는 별도 워커로 분리. 저사양·간이 데모는 A.
+
+### 11.3 신규 인터페이스 (스케치)
+```
+# 방식 A(브라우저 STT): 신규 백엔드 엔드포인트 불필요 — 인식 텍스트를 기존 /api/message로 전송.
+# 방식 B(서버 STT):
+POST /api/transcribe   (audio chunk/blob) → { text }   # 또는 WS 스트리밍
+  - SessionManager에 STT 단계 추가(GPU 직렬화 정책 재검토: STT는 LLM 큐와 분리 고려)
+```
+- 프론트: `CallPage`에 음성/텍스트 모드 토글, `MediaRecorder`/`getUserMedia`로 오디오 캡처, VAD(무음 임계 또는 `webrtcvad`/브라우저 분석), 마이크 권한 처리.
+- 상태머신 확장: `IDLE → LISTENING → (STT) → WAITING → PLAYING → LISTENING`(연속 루프). barge-in: 응답 재생 중 마이크 입력 차단 또는 중단 후 재청취(정책 FR-28).
+
+### 11.4 리스크 / 고려
+- iOS Safari `getUserMedia`/autoplay 제약, 마이크 권한 UX(고령 사용자 안내).
+- 에코/하울링: 스피커 출력이 마이크로 재유입 → 응답 재생 중 청취 중단(half-duplex) 기본.
+- GPU 경합: Whisper + TTS + SadTalker가 단일 GPU·`max_workers=1`을 공유 → 지연 누적. STT 분리 워커/큐 검토.
+- 프라이버시: 음성 원본·전사 텍스트의 저장/전송 범위를 DR 원칙(in-memory·로그 금지)에 맞춰 정의.
