@@ -130,14 +130,15 @@ SoCall/
 - [x] 4e. `backend/config.py`: 미사용 `TEMPLATES_DIR`/`STATIC_DIR` + makedirs 제거
 - **출구 조건 충족(정적)**: `npm run build` green + `py_compile` OK + Jinja 잔존 0, 적대적 리뷰 approve. *(서버 기동 live 서빙은 GPU/모델 필요 — Phase 5/수동)*
 
-### Phase 5 — 검증 + 리뷰 루프 (별도 레인)
-- [ ] 5a. 백엔드 4경로 수동 검증(키 有→Gemini / 키 無→Ollama / Gemini 실패→폴백 / 잘못된 키→친절 오류)
-- [ ] 5b. 모바일(iOS Safari/Chrome) 자동재생·오디오 unlock 검증
-- [ ] 5c. 딥링크(/call/:id 새로고침), WS 중복 연결 없음 검증
-- [ ] 5d. `tsc --noEmit` 0 에러 + `vite build` 성공
-- [ ] 5e. 키 비유출 검증(로그/응답/디스크에 키·대화 원문 미노출)
-- [ ] 5f. code-review / verifier 패스(별도 컨텍스트)
-- [ ] 5g. 커밋
+### Phase 5 — 검증 + 리뷰 루프 (별도 레인) ✅ 정적 완료 / live 수동 대기(2026-06-09)
+- [~] 5a. 백엔드 4경로(키 有→Gemini / 無→Ollama / 잘못된 키→폴백 / 망 차단→폴백): 로직·계약 정적 검증 완료. **live 실행은 GPU+Ollama+실제 키 필요 → `docs/RUNBOOK.md` §5a**
+- [~] 5b. 모바일 자동재생·오디오 unlock: 코드 경로 정적 확인. **live는 실제 브라우저/모바일 필요 → RUNBOOK §5b**
+- [~] 5c. 딥링크·WS 중복 연결 없음: SPA 폴백·`ws.ts` idempotent 정적 확인. **live는 브라우저 필요 → RUNBOOK §5c**
+- [x] 5d. `tsc --noEmit` 0 에러 + `vite build` 성공 (42 modules, dist 생성)
+- [x] 5e. 키 비유출 감사 **no-leak**: 백엔드 로그/응답/디스크 + 프론트 localStorage 전 surface 점검, 누출 0
+- [x] 5f. 통합 적대적 리뷰 통과(verdict consistent): REST/WS 계약 일관·하이브리드 LLM 정합·문서 런북 정확. stale 주석(ws.ts) 1건 정정
+- [x] 5g. 커밋(Phase 0~5 각 단계 커밋·푸시 완료)
+- **종합 verdict: `ready-for-live-test`** — 정적 검증 전부 통과, 차단 이슈 0. live 항목은 `docs/RUNBOOK.md`로 수행.
 
 ### Phase 6 — 음성 인식 화상 대화 모드 (future, 이번 범위 외)
 > 텍스트 입력을 음성으로 대체하여 실제 통화처럼 핸즈프리 대화. 기존 파이프라인(LLM→TTS→SadTalker)을 재사용하고 입력단(STT)과 통화 루프만 추가. 상세: PRD §4.7, TRD §11, WIREFRAMES §3b.
