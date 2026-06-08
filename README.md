@@ -11,17 +11,18 @@
 
 ```
 SoCall/
-├── server.py           # FastAPI 서버 진입점
-├── config.py           # 경로 및 모델 설정값
-├── pipeline.py         # AI 파이프라인 (LLM + TTS + SadTalker)
-├── session_manager.py  # 세션 및 백그라운드 작업 관리
-├── requirements.txt    # Python 의존성
-├── templates/          # Jinja2 HTML 템플릿
-│   ├── upload.html     # 업로드/설정 페이지
-│   └── call.html       # 영상통화 페이지
-├── static/             # 정적 파일 (CSS, JS)
-│   ├── style.css       # 모바일 다크 테마 스타일
-│   └── call.js         # 통화 화면 상태 머신 + WebSocket
+├── backend/            # Python 백엔드 소스
+│   ├── server.py           # FastAPI 서버 진입점
+│   ├── config.py           # 경로 및 모델 설정값
+│   ├── pipeline.py         # AI 파이프라인 (LLM + TTS + SadTalker)
+│   ├── session_manager.py  # 세션 및 백그라운드 작업 관리
+│   ├── requirements.txt    # Python 의존성
+│   ├── templates/          # Jinja2 HTML 템플릿
+│   │   ├── upload.html     # 업로드/설정 페이지
+│   │   └── call.html       # 영상통화 페이지
+│   └── static/             # 정적 파일 (CSS, JS)
+│       ├── style.css       # 모바일 다크 테마 스타일
+│       └── call.js         # 통화 화면 상태 머신 + WebSocket
 ├── assets/             # 샘플 데이터
 │   ├── sample_photo.png
 │   ├── sample_voice.wav
@@ -37,10 +38,10 @@ SoCall/
 
 | 파일 | 역할 |
 |------|------|
-| `server.py` | FastAPI 웹 서버. 업로드 페이지, 통화 페이지, REST API, WebSocket 실시간 알림 제공 |
-| `config.py` | 모든 경로(`SESSION_DIR`, `SADTALKER_DIR` 등)와 모델/서버 설정 집중 관리 |
-| `pipeline.py` | UI에 의존하지 않는 순수 AI 파이프라인. LLM 응답 생성, TTS 음성 합성, SadTalker 영상 생성, idle 영상 생성 담당. 모든 모델을 싱글턴으로 캐싱 |
-| `session_manager.py` | 세션 생명주기 관리. ThreadPoolExecutor(max_workers=1)로 GPU 작업 직렬화, 만료 세션 자동 정리 |
+| `backend/server.py` | FastAPI 웹 서버. 업로드 페이지, 통화 페이지, REST API, WebSocket 실시간 알림 제공 |
+| `backend/config.py` | 모든 경로(`SESSION_DIR`, `SADTALKER_DIR` 등)와 모델/서버 설정 집중 관리 |
+| `backend/pipeline.py` | UI에 의존하지 않는 순수 AI 파이프라인. LLM 응답 생성, TTS 음성 합성, SadTalker 영상 생성, idle 영상 생성 담당. 모든 모델을 싱글턴으로 캐싱 |
+| `backend/session_manager.py` | 세션 생명주기 관리. ThreadPoolExecutor(max_workers=1)로 GPU 작업 직렬화, 만료 세션 자동 정리 |
 
 ## 기술 스택
 
@@ -60,11 +61,11 @@ SoCall/
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                      server.py (FastAPI)                     │
+│                  backend/server.py (FastAPI)                 │
 │                                                             │
 │  ┌──────────────────────────────────────────────────────┐   │
 │  │  1. 업로드 페이지 (GET /)                            │   │
-│  │     templates/upload.html                            │   │
+│  │     backend/templates/upload.html                    │   │
 │  │                                                      │   │
 │  │  - 인물 사진 업로드 (jpg/png)                        │   │
 │  │  - 목소리 샘플 업로드 (wav/mp3)                      │   │
@@ -74,7 +75,7 @@ SoCall/
 │             │ POST /api/session                              │
 │             ▼                                               │
 │  ┌──────────────────────────────────────────────────────┐   │
-│  │  2. 세션 생성 (session_manager.py)                   │   │
+│  │  2. 세션 생성 (backend/session_manager.py)           │   │
 │  │                                                      │   │
 │  │  - 세션 디렉토리 생성, 파일 저장                     │   │
 │  │  - build_persona() → 페르소나 시스템 프롬프트 생성   │   │
@@ -85,7 +86,7 @@ SoCall/
 │             ▼                                               │
 │  ┌──────────────────────────────────────────────────────┐   │
 │  │  3. 통화 페이지 (GET /call/{session_id})             │   │
-│  │     templates/call.html + static/call.js             │   │
+│  │     backend/templates/call.html + backend/static/call.js │
 │  │                                                      │   │
 │  │  ┌─ 초기화 ──────────────────────────┐               │   │
 │  │  │ - idle 영상 프리로드 (Blob URL)   │               │   │
@@ -208,14 +209,14 @@ pip install TTS  # Coqui TTS 별도 설치
 ### 4. 실행
 
 ```bash
-python server.py
+python backend/server.py
 ```
 
 서버가 `http://localhost:8000` 에서 시작됩니다.
 
 ---
 
-## 설정값 (config.py)
+## 설정값 (backend/config.py)
 
 | 설정 | 기본값 | 설명 |
 |------|--------|------|

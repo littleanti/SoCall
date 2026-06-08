@@ -1,16 +1,19 @@
 import os
 
 # === 경로 설정 ===
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_DIR = os.path.join(BASE_DIR, "output")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))   # .../SoCall/backend
+REPO_ROOT = os.path.dirname(BASE_DIR)                    # .../SoCall
+
+# vendored/생성 자원은 repo 루트 유지 (물리 이동 없음)
+OUTPUT_DIR = os.path.join(REPO_ROOT, "output")
 SESSION_DIR = os.path.join(OUTPUT_DIR, "sessions")
 
 # SadTalker 경로 (git clone https://github.com/OpenTalker/SadTalker)
-SADTALKER_DIR = os.path.join(BASE_DIR, "SadTalker")
+SADTALKER_DIR = os.path.join(REPO_ROOT, "SadTalker")
 SADTALKER_CHECKPOINT_DIR = os.path.join(SADTALKER_DIR, "checkpoints")
 SADTALKER_RESULT_DIR = os.path.join(OUTPUT_DIR, "results")
 
-# 템플릿 / 정적 파일
+# 템플릿 / 정적 파일 (소스 옆 자원 — backend/ 기준)
 TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
