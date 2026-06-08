@@ -3,25 +3,37 @@ import os
 # === 경로 설정 ===
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
+SESSION_DIR = os.path.join(OUTPUT_DIR, "sessions")
 
 # SadTalker 경로 (git clone https://github.com/OpenTalker/SadTalker)
 SADTALKER_DIR = os.path.join(BASE_DIR, "SadTalker")
 SADTALKER_CHECKPOINT_DIR = os.path.join(SADTALKER_DIR, "checkpoints")
 SADTALKER_RESULT_DIR = os.path.join(OUTPUT_DIR, "results")
 
-# 임시 파일 경로
-REF_AUDIO_PATH = os.path.join(OUTPUT_DIR, "ref_audio.wav")
-SOURCE_IMAGE_PATH = os.path.join(OUTPUT_DIR, "source.jpg")
-TEMP_VOICE_PATH = os.path.join(OUTPUT_DIR, "temp_voice.wav")
+# 템플릿 / 정적 파일
+TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+
+# === FastAPI 설정 ===
+FASTAPI_HOST = "0.0.0.0"
+FASTAPI_PORT = 8000
 
 # === LLM 설정 ===
-LLM_MODEL = "llama3.1"
+LLM_MODEL = "qwen3:4b"
 LLM_TEMPERATURE = 0.7
 
 # === TTS 설정 ===
 TTS_MODEL = "tts_models/multilingual/multi-dataset/xtts_v2"
 TTS_LANGUAGE = "ko"
 
+# === Idle 영상 설정 ===
+IDLE_VIDEO_COUNT = 3
+IDLE_DURATION_SEC = 3.0
+NOISE_AMPLITUDE = 0.002
+
 # === 디렉토리 자동 생성 ===
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(SESSION_DIR, exist_ok=True)
 os.makedirs(SADTALKER_RESULT_DIR, exist_ok=True)
+os.makedirs(TEMPLATES_DIR, exist_ok=True)
+os.makedirs(STATIC_DIR, exist_ok=True)

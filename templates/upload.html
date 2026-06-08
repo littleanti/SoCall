@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <title>SoCall - AI 말벗 도우미</title>
+    <link rel="stylesheet" href="/static/style.css?v=2">
+</head>
+<body class="upload-page">
+    <div class="upload-container">
+        <h1>SoCall</h1>
+        <p class="subtitle">AI 말벗 도우미 서비스</p>
+
+        <form id="upload-form" enctype="multipart/form-data">
+            <div class="form-group">
+                <label for="photo">인물 사진</label>
+                <input type="file" id="photo" name="photo" accept="image/jpeg,image/png" required>
+                <div class="file-preview" id="photo-preview"></div>
+            </div>
+
+            <div class="form-group">
+                <label for="audio">목소리 샘플</label>
+                <input type="file" id="audio" name="audio" accept="audio/wav,audio/mp3,audio/mpeg" required>
+            </div>
+
+            <div class="form-group">
+                <label for="chat_history">대화 내역</label>
+                <textarea id="chat_history" name="chat_history" rows="5"
+                          placeholder="카카오톡 대화 내보내기 등..." required></textarea>
+            </div>
+
+            <button type="submit" id="submit-btn">
+                <span class="btn-text">통화 시작</span>
+                <span class="btn-loading" style="display:none;">
+                    <span class="spinner"></span>
+                    준비 중... (idle 영상 생성)
+                </span>
+            </button>
+        </form>
+
+        <div id="error-msg" class="error-msg" style="display:none;"></div>
+    </div>
+
+    <script>
+        const form = document.getElementById('upload-form');
+        const submitBtn = document.getElementById('submit-btn');
+        const btnText = submitBtn.querySelector('.btn-text');
+        const btnLoading = submitBtn.querySelector('.btn-loading');
+        const errorMsg = document.getElementById('error-msg');
+        const photoInput = document.getElementById('photo');
+        const photoPreview = document.getElementById('photo-preview');
+
+        // 사진 미리보기
+        photoInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (file) {
+                const reader = new FileReader();
+                reader.onload = (ev) => {
+                    photoPreview.innerHTML = `<img src="${ev.target.result}" alt="preview">`;
+                };
+                reader.readAsDataURL(file);
+            }
+        });
+
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            errorMsg.style.display = 'none';
+            btnText.style.display = 'none';
+            btnLoading.style.display = 'inline-flex';
+            submitBtn.disabled = true;
+
+            const formData = new FormData(form);
+
+            try {
+                const resp = await fetch('/api/session', {
+                    method: 'POST',
+                    body: formData,
+                });
+
+                if (!resp.ok) {
+                    const data = await resp.json();
+                    throw new Error(data.error || '세션 생성 실패');
+                }
+
+                const data = await resp.json();
+                window.location.href = `/call/${data.session_id}`;
+            } catch (err) {
+                errorMsg.textContent = err.message;
+                errorMsg.style.display = 'block';
+                btnText.style.display = 'inline';
+                btnLoading.style.display = 'none';
+                submitBtn.disabled = false;
+            }
+        });
+    </script>
+</body>
+</html>
