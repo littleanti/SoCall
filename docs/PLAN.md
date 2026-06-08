@@ -104,12 +104,13 @@ SoCall/
 
 > Phase 1 리뷰 후속(비차단): ① 잘못된 키→Ollama 폴백 시 "로컬 모드 전환"을 사용자에게 안내(Phase 2 프론트 `llm_provider` 표시). ② `_classify_llm_error` 5xx 부분문자열 매칭 정밀화(현재 라벨링만 영향). ③ (선행 버그·범위 외) `ChatPromptTemplate.from_messages`가 history의 리터럴 `{}`를 템플릿 변수로 파싱 → 별도 수정 권장.
 
-### Phase 2 — React 프론트 툴체인 + 설정 화면
-- [ ] 2a. `frontend/` 생성: package.json, vite.config.ts(base:'/', proxy), tsconfig, tailwind/postcss config, index.html(모바일 meta)
-- [ ] 2b. `src/main.tsx`, `src/App.tsx`(헤더 + 라우트, 4탭/게이트 미채택), `src/index.css`(persora 토큰)
-- [ ] 2c. `lib/api.ts`(fetch 래퍼), `lib/keyStore.ts`(키 localStorage 저장/읽기/삭제), `lib/config.ts`(`API_KEY_STORAGE_KEY` 등), `components/Toast.tsx`
-- [ ] 2d. `routes/SetupPage.tsx`: upload.html 이식(FormData multipart + 사진 미리보기 + 로딩 버튼) + `components/KeyInput.tsx`(선택 입력 + 안내 + 발급 링크 + 마운트 시 localStorage prefill·변경 시 저장)
-- **출구 조건**: 설정 화면에서 세션 생성 → /call/:id 이동 동작.
+### Phase 2 — React 프론트 툴체인 + 설정 화면 ✅ 완료(2026-06-09, build green)
+- [x] 2a. `frontend/` 생성: package.json(react18/vite5/tailwind3), vite.config.ts(base:'/', dev proxy /api·/media·/ws→:8000, `@`→src), tsconfig, tailwind/postcss, index.html(모바일 meta)
+- [x] 2b. `src/main.tsx`(BrowserRouter), `src/App.tsx`(sticky 헤더 + 라우트 `/`·`/call/:sessionId`, 4탭/키게이트 미채택), `src/index.css`(persora 토큰)
+- [x] 2c. `lib/api.ts`(createSession + sendMessage/getStatus/getIdle/getHistory 스텁), `lib/keyStore.ts`(localStorage `socall_gemini_key`), `lib/config.ts`, `components/Toast.tsx`(React Context)
+- [x] 2d. `routes/SetupPage.tsx`(upload.html 이식: FormData multipart, 사진 미리보기, 로딩 버튼) + `components/KeyInput.tsx`(선택 입력·안내·발급 링크·localStorage prefill). `CallPage.tsx`는 Phase 3용 스텁
+- [x] (Phase 4c 앞당김) `.gitignore`에 `frontend/node_modules`·`frontend/dist` + Python `lib/` 패턴이 `frontend/src/lib/`를 무시하던 문제 재포함(`!frontend/src/lib/`)
+- **출구 조건 충족**: `npm install` + `npm run build`(tsc 0 에러 + vite build, dist 생성) green. 적대적 리뷰 approve. *(브라우저 실행/세션 생성 live 확인은 백엔드 기동 필요 — Phase 5/수동)*
 
 ### Phase 3 — React 통화 화면 (상태머신 이식)
 - [ ] 3a. `lib/ws.ts`: WebSocket(ws/wss 스위치, keepalive, 재연결) 캡슐화

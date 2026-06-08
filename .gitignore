@@ -223,3 +223,10 @@ output/
 # Libs
 gfpgan/
 SadTalker/
+
+# Frontend (React/Vite) — 빌드 산출물·의존성은 커밋하지 않음 (배포 시 항상 npm run build)
+frontend/node_modules
+frontend/dist
+# 상단 Python `lib/` 패턴이 frontend/src/lib/ 를 잡아먹지 않도록 재포함
+!frontend/src/lib/
+!frontend/src/lib/**

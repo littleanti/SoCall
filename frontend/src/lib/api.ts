@@ -1,0 +1,78 @@
+// REST API fetch 래퍼 (TRD §5.2 계약).
+// 동일 출처(프로덕션) 또는 Vite proxy(개발)를 통해 백엔드 FastAPI 와 통신한다.
+
+/** /api/status 응답. job 진행 상태에 따라 필드가 달라진다. */
+export interface JobStatus {
+  status: 'pending' | 'processing' | 'done' | 'error' | string;
+  video_url?: string;
+  audio_url?: string;
+  response_text?: string;
+  llm_provider?: 'gemini' | 'ollama' | string;
+  error?: string;
+}
+
+/** 대화 기록 메시지. */
+export interface Msg {
+  role: 'user' | 'assistant' | string;
+  content?: string;
+  text?: string;
+  [key: string]: unknown;
+}
+
+/** 응답 본문에 error 필드가 있으면 그것을, 없으면 상태 텍스트로 Error 를 던진다. */
+async function jsonOrThrow<T>(resp: Response): Promise<T> {
+  let data: unknown = null;
+  try {
+    data = await resp.json();
+  } catch {
+    // 본문 없음/파싱 실패
+  }
+  if (!resp.ok) {
+    const message =
+      data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : `요청 실패 (${resp.status})`;
+    throw new Error(message);
+  }
+  return data as T;
+}
+
+/**
+ * 세션 생성: photo, audio, chat_history, api_key 를 multipart 로 POST.
+ * 주의: Content-Type 을 수동 지정하지 않는다(브라우저가 multipart boundary 를 설정).
+ */
+export async function createSession(form: FormData): Promise<{ session_id: string }> {
+  const resp = await fetch('/api/session', {
+    method: 'POST',
+    body: form,
+  });
+  return jsonOrThrow<{ session_id: string }>(resp);
+}
+
+/** 사용자 메시지 제출 → 백그라운드 파이프라인 시작 (Phase 3 에서 사용). */
+export async function sendMessage(sessionId: string, text: string): Promise<{ job_id: string }> {
+  const resp = await fetch('/api/message', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: sessionId, text }),
+  });
+  return jsonOrThrow<{ job_id: string }>(resp);
+}
+
+/** 작업 상태 폴링 (Phase 3 에서 사용). */
+export async function getStatus(sessionId: string, jobId: string): Promise<JobStatus> {
+  const resp = await fetch(`/api/status/${sessionId}/${jobId}`);
+  return jsonOrThrow<JobStatus>(resp);
+}
+
+/** idle 영상 URL 목록 (Phase 3 에서 사용). */
+export async function getIdle(sessionId: string): Promise<{ idle_videos: string[] }> {
+  const resp = await fetch(`/api/idle/${sessionId}`);
+  return jsonOrThrow<{ idle_videos: string[] }>(resp);
+}
+
+/** 대화 기록 (Phase 3 에서 사용). */
+export async function getHistory(sessionId: string): Promise<{ messages: Msg[] }> {
+  const resp = await fetch(`/api/history/${sessionId}`);
+  return jsonOrThrow<{ messages: Msg[] }>(resp);
+}

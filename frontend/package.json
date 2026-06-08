@@ -1,0 +1,28 @@
+{
+  "name": "socall-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "SoCall 모바일 React 프론트엔드 (AI 말벗 도우미). 백엔드 FastAPI(backend/)와 동일 출처로 서빙.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.26.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.42",
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.41",
+    "tailwindcss": "^3.4.10",
+    "typescript": "^5.5.4",
+    "vite": "^5.4.8"
+  }
+}
