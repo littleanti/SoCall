@@ -140,57 +140,57 @@ SoCall/
 - [x] 5g. 커밋(Phase 0~5 각 단계 커밋·푸시 완료)
 - **종합 verdict: `ready-for-live-test`** — 정적 검증 전부 통과, 차단 이슈 0. live 항목은 `docs/RUNBOOK.md`로 수행.
 
-### Phase 6 — 음성 인식 화상 대화 모드 (future, 이번 범위 외)
+### Phase 6 — 음성 인식 화상 대화 모드 ✅ 코드 완료(정적 게이트 통과) / live 수동 대기(2026-06-10)
 > 텍스트 입력을 음성으로 대체하여 실제 통화처럼 핸즈프리 대화. 기존 파이프라인(LLM→TTS→SadTalker)을 재사용하고 입력단(STT)과 통화 루프만 추가. 상세: PRD §4.7, TRD §11, WIREFRAMES §3b.
-- [ ] 6a. STT 방식 결정: 브라우저 Web Speech API(A) vs 서버 Whisper(B) vs 클라우드 STT(C) — 플랫폼·프라이버시·GPU 부하 기준(기본 검토안: B)
-- [ ] 6b. (방식 B 선택 시) `backend/`에 STT 단계 추가: `POST /api/transcribe` 또는 WS 스트리밍, GPU 직렬화 정책 재검토(STT를 LLM 큐와 분리)
-- [ ] 6c. 프론트 `CallPage`: 음성/텍스트 모드 토글, `getUserMedia`/`MediaRecorder` 오디오 캡처, VAD(발화 종료 감지), 마이크 권한 UX
-- [ ] 6d. 상태머신 확장: `IDLE→LISTENING→WAITING→PLAYING→LISTENING` 연속 루프, barge-in 정책(half-duplex)
-- [ ] 6e. 라이브 자막(선택), 마이크 펄스/파형 시각화, 고령 사용자 친화 안내
-- [ ] 6f. 검증: iOS Safari getUserMedia/권한, 에코/하울링, STT 정확도(한국어), GPU 경합 지연
-- **출구 조건**: 음성으로 핸즈프리 통화가 텍스트 모드와 동등한 품질로 동작.
+- [x] 6a. **STT 방식 결정 = A. 브라우저 Web Speech API(`webkitSpeechRecognition`)** 확정(2026-06-10). 근거: 핀 고정 스택(`numpy<2.0.0`/`transformers==4.36.2`)·단일 GPU `max_workers=1`(TTS+SadTalker 경합) 보존, 신규 Python 의존성 0, 백엔드 무변경(기존 `/api/message` 재사용). 트레이드오프: iOS Safari 편차·인식 브라우저 엔진 경유(프라이버시 고지). 서버 Whisper(B/B+분리워커)는 비채택(미래 옵션으로 TRD §11 보존).
+- [x] 6b. 백엔드 무변경 — 방식 A 는 STT 가 브라우저에서 일어나 인식 텍스트를 기존 `POST /api/message` 로 전송. 신규 엔드포인트·GPU 정책 변경 없음.
+- [x] 6c. 신규 `frontend/src/lib/speech.ts`: `SpeechRecognition`/`webkitSpeechRecognition` 캡슐화(한국어 `lang='ko-KR'`, `continuous=false`, `interimResults=true`, 미지원 브라우저 감지 `isSpeechSupported()`, 시작/중지/결과·에러 콜백, idempotent stop).
+- [x] 6d. `CallPage`: 음성/텍스트 모드 토글, 상태머신 확장 `IDLE→LISTENING→WAITING→PLAYING→LISTENING`(응답 종료 시 자동 재청취), barge-in=half-duplex(응답 재생 중 청취 중단). 음성 인식 시작이 사용자 제스처(토글/탭)이므로 AudioContext unlock 도 그 안에서 동기 수행.
+- [x] 6e. 라이브 자막(STT interim 결과), 마이크 펄스 시각화, 고령 사용자 친화 안내 문구·마이크 권한 UX.
+- [~] 6f. 검증: 정적 게이트(`tsc --noEmit`+`vite build`) 통과 + 적대적 리뷰. **iOS Safari getUserMedia/권한·에코·한국어 STT 정확도 live 검증은 실제 브라우저/모바일 필요 → RUNBOOK §6**.
+- **출구 조건(정적)**: 음성/텍스트 토글·연속 루프·폴백(미지원 시 텍스트 모드)·정적 게이트 통과 + 차단 0 → `ready-for-live-test`. live 는 RUNBOOK.
 
-### Phase 7 — 대화 내역 기반 페르소나 분석 (persora 탭 1 이식)
+### Phase 7 — 대화 내역 기반 페르소나 분석 (persora 탭 1 이식) ✅ 완료(2026-06-09, 커밋 d74ee1f)
 
 > 통화 아바타가 상대방(고인/그리운 인물)의 실제 말투·말 길이로 응답하도록, 세션 생성 시 대화 내역을 분석해 통화 시스템 프롬프트를 동적 구성. 분석은 best-effort — 어떤 실패도 세션 생성을 막지 않음(정적 `build_persona` 폴백). 상세: PRD §4.8, TRD §12, WIREFRAMES §6, PERSONA.md.
 
-#### 7a. 백엔드 분석 파이프라인 (`backend/pipeline.py`)
-- [ ] `config.py` 에 `PERSONA_ANALYSIS_MAX_CHARS = 6000`(분석 입력 단일 컷 상수) 추가
-- [ ] `PERSONA_FIELDS`(persora 11키), `ANALYSIS_SYSTEM`(JSON 강제·think 태그 금지), `PersonaAnalysis` dataclass 추가
-- [ ] `parse_kakao_chat_tail(raw, max_chars)`: CRLF 정규화 → 카카오 머리말 제거 → 말미 컷(줄 경계 보존) → trim
-- [ ] `build_persona_analysis_prompt(conversation, name, my_name)`: my_name 有→이중, 無→단일(평면). JSON 리터럴 `{{ }}` 이스케이프
-- [ ] `extract_json(text)`: `<think>` 선제거 → 펜스 제거 → 문자열-인식 균형 `{...}` → 전체 파싱 → `{"raw":text}`
-- [ ] `speech_summary(p)`, `build_call_persona_prompt(analysis)`(2문장·TTS친화(이모지/괄호 금지)·my_name 호명·AI 비공개)
-- [ ] `analyze_persona(...)`: 기존 `generate_response(persona_prompt=ANALYSIS_SYSTEM, conversation_history=None, …)` 재사용 + `extract_json` + `_normalize_persona_payload`
-- [ ] `build_persona`·`generate_response`·`_invoke_chain` 무변경 확인(폴백·통화 경로 보존)
-- **출구 조건**: `python -m py_compile backend/pipeline.py` 통과. `extract_json` 이 think블록/문자열내 중괄호/garbage 입력에서 올바르게 동작.
+#### 7a. 백엔드 분석 파이프라인 (`backend/pipeline.py`) ✅
+- [x] `config.py` 에 `PERSONA_ANALYSIS_MAX_CHARS = 6000`(분석 입력 단일 컷 상수) 추가
+- [x] `PERSONA_FIELDS`(persora 11키), `ANALYSIS_SYSTEM`(JSON 강제·think 태그 금지), `PersonaAnalysis` dataclass 추가
+- [x] `parse_kakao_chat_tail(raw, max_chars)`: CRLF 정규화 → 카카오 머리말 제거 → 말미 컷(줄 경계 보존) → trim
+- [x] `build_persona_analysis_prompt(conversation, name, my_name)`: my_name 有→이중, 無→단일(평면). JSON 리터럴 `{{ }}` 이스케이프
+- [x] `extract_json(text)`: `<think>` 선제거 → 펜스 제거 → 문자열-인식 균형 `{...}` → 전체 파싱 → `{"raw":text}`
+- [x] `speech_summary(p)`, `build_call_persona_prompt(analysis)`(2문장·TTS친화(이모지/괄호 금지)·my_name 호명·AI 비공개)
+- [x] `analyze_persona(...)`: 기존 `generate_response(persona_prompt=ANALYSIS_SYSTEM, conversation_history=None, …)` 재사용 + `extract_json` + `_normalize_persona_payload`
+- [x] `build_persona`·`generate_response`·`_invoke_chain` 무변경 확인(폴백·통화 경로 보존)
+- **출구 조건 충족**: `python -m py_compile backend/pipeline.py` 통과. `extract_json` 이 think블록/문자열내 중괄호/garbage 입력에서 올바르게 동작.
 
-#### 7b. 세션 통합 + 폴백 (`backend/session_manager.py`)
-- [ ] `Session` 에 in-memory 필드 추가: `name`, `my_name`, `persona_fields`, `my_persona_fields`, `persona_provider`, `persona_analyzed`(DR-6/7/8)
-- [ ] import 확장 + `logging` 도입
-- [ ] `create_session` 시그니처에 `name=""`, `my_name=""` 추가 + 본문: `cleaned=parse_kakao_chat_tail(...)` → `if cleaned and name:` 분석 시도 → 성공 시 `build_call_persona_prompt`, 실패/유효성미달 시 정적 폴백
-- [ ] `_extract_other_fields(analysis)` 헬퍼(raw 있음·dict 아님·핵심 필드 전무 → None=폴백)
-- [ ] 관찰 로그는 `persona_analyzed`·`persona_provider` 만. `_run_pipeline` 무변경 확인
-- **출구 조건**: `py_compile` 통과. 분석 LLMError/JSON실패/빈name 모든 경로에서 `create_session` 이 예외 없이 Session 반환. `name` 빈값에서 422 없음.
+#### 7b. 세션 통합 + 폴백 (`backend/session_manager.py`) ✅
+- [x] `Session` 에 in-memory 필드 추가: `name`, `my_name`, `persona_fields`, `my_persona_fields`, `persona_provider`, `persona_analyzed`(DR-6/7/8)
+- [x] import 확장 + `logging` 도입
+- [x] `create_session` 시그니처에 `name=""`, `my_name=""` 추가 + 본문: `cleaned=parse_kakao_chat_tail(...)` → `if cleaned and name:` 분석 시도 → 성공 시 `build_call_persona_prompt`, 실패/유효성미달 시 정적 폴백
+- [x] `_extract_other_fields(analysis)` 헬퍼(raw 있음·dict 아님·핵심 필드 전무 → None=폴백)
+- [x] 관찰 로그는 `persona_analyzed`·`persona_provider` 만. `_run_pipeline` 무변경 확인
+- **출구 조건 충족**: `py_compile` 통과. 분석 LLMError/JSON실패/빈name 모든 경로에서 `create_session` 이 예외 없이 Session 반환. `name` 빈값에서 422 없음.
 
-#### 7c. 서버 엔드포인트 (`backend/server.py`)
-- [ ] `/api/session` 에 `name: str = Form("")`, `my_name: str = Form("")` 추가, `manager.create_session(..., name=name.strip(), my_name=my_name.strip())`
-- [ ] 응답에 `persona_analyzed`(bool)·`persona_provider`(enum|null) 추가. 페르소나 요약·대화 원문 미포함(DR-6/7)
-- **출구 조건**: `py_compile` 통과. 기존 필드만 보낸 레거시 요청도 200(무회귀).
+#### 7c. 서버 엔드포인트 (`backend/server.py`) ✅
+- [x] `/api/session` 에 `name: str = Form("")`, `my_name: str = Form("")` 추가, `manager.create_session(..., name=name.strip(), my_name=my_name.strip())`
+- [x] 응답에 `persona_analyzed`(bool)·`persona_provider`(enum|null) 추가. 페르소나 요약·대화 원문 미포함(DR-6/7)
+- **출구 조건 충족**: `py_compile` 통과. 기존 필드만 보낸 레거시 요청도 200(무회귀).
 
-#### 7d. 프론트 입력 개선 (`frontend/src/`)
-- [ ] 신규 `lib/chatFile.ts`: `MAX_CHAT_CHARS=6000`(서버 상수와 일치), `parseKakaoChatTail` TS 이식
-- [ ] `lib/api.ts`: `createSession` 응답 타입에 `persona_analyzed?`/`persona_provider?` 추가(시그니처·로직 무변경)
-- [ ] `SetupPage.tsx`: state `name`/`myName`/`chatFileName` 추가, 대화 상대 카드(이름 2단), 대화 내역 카드에 `.txt` 첨부 버튼 + 파일명/길이 피드백
-- [ ] `onChatFileChange`(FileReader utf-8 → parseKakaoChatTail → setChatHistory), `onSubmit` 검증(name 필수)·제출 시 1회 정규화·FormData(name 필수/my_name 선택) 추가
-- **출구 조건**: `npx tsc --noEmit` + `npm run build`(vite) 통과. 빌드 게이트 무회귀.
+#### 7d. 프론트 입력 개선 (`frontend/src/`) ✅
+- [x] 신규 `lib/chatFile.ts`: `MAX_CHAT_CHARS=6000`(서버 상수와 일치), `parseKakaoChatTail` TS 이식
+- [x] `lib/api.ts`: `createSession` 응답 타입(`CreateSessionResult`)에 `persona_analyzed?`/`persona_provider?` 추가(시그니처·로직 무변경)
+- [x] `SetupPage.tsx`: state `name`/`myName`/`chatFileName` 추가, 대화 상대 카드(이름 2단), 대화 내역 카드에 `.txt` 첨부 버튼 + 파일명/길이 피드백
+- [x] `onChatFileChange`(FileReader utf-8 → parseKakaoChatTail → setChatHistory), `onSubmit` 검증(name 필수)·제출 시 1회 정규화·FormData(name 필수/my_name 선택) 추가
+- **출구 조건 충족**: `npx tsc --noEmit` + `npm run build`(vite) 통과. 빌드 게이트 무회귀.
 
-#### 7e. 검증 (적대적 + 무회귀)
-- [ ] 정적 게이트: backend `py_compile`(pipeline/session_manager/server) + frontend `tsc`+`vite build` 전부 통과
-- [ ] 폴백 경로: (i) Ollama JSON 성공, (ii) `<think>`/펜스 혼입 → extract_json 정상, (iii) 분석 전면 실패 → 정적 폴백·세션 생성 성공, (iv) name 빈값 → 정적 폴백·422 없음
-- [ ] 도메인: 분석 성공 시 통화 시스템 프롬프트 주체가 other_persona(상대방)인지, my_name 호명이 들어가는지 확인
-- [ ] DR 점검: 로그·`/api/session`·`/api/history` 응답에 api_key·대화원문·페르소나 JSON 미노출(grep)
-- **종합 출구 조건**: 정적 게이트 통과 + 차단 이슈 0 + 분석 실패가 세션 생성을 막지 않음 → `ready-for-live-test`(라이브는 RUNBOOK).
+#### 7e. 검증 (적대적 + 무회귀) ✅
+- [x] 정적 게이트: backend `py_compile`(pipeline/session_manager/server) + frontend `tsc`+`vite build` 전부 통과
+- [x] 폴백 경로: (i) Ollama JSON 성공, (ii) `<think>`/펜스 혼입 → extract_json 정상, (iii) 분석 전면 실패 → 정적 폴백·세션 생성 성공, (iv) name 빈값 → 정적 폴백·422 없음
+- [x] 도메인: 분석 성공 시 통화 시스템 프롬프트 주체가 other_persona(상대방)인지, my_name 호명이 들어가는지 확인
+- [x] DR 점검: 로그·`/api/session`·`/api/history` 응답에 api_key·대화원문·페르소나 JSON 미노출(grep)
+- **종합 verdict: `ready-for-live-test`** — 정적 게이트 통과 + 차단 이슈 0 + 분석 실패가 세션 생성을 막지 않음. live 는 RUNBOOK. 커밋 d74ee1f 로 반영.
 
 ## 4. 검증 기준 (PRD Acceptance 매핑)
 - A1/A2 LLM 분기: 키 有→Gemini, 키 無→Ollama 응답 + 상태 표시 *(Phase 5a)*

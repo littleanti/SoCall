@@ -43,7 +43,7 @@ SoCall/
 |------|------|
 | `backend/server.py` | FastAPI 웹 서버. REST API, WebSocket 실시간 알림, 미디어 서빙, React `dist/` 정적 서빙 + SPA 딥링크 폴백 |
 | `backend/config.py` | 모든 경로(`SESSION_DIR`, `SADTALKER_DIR`, `DIST_DIR` 등)와 모델/서버 설정 집중 관리 |
-| `backend/pipeline.py` | UI에 의존하지 않는 순수 AI 파이프라인. LLM 응답 생성(Gemini 기본 + Ollama 폴백), TTS 음성 합성, SadTalker 영상 생성, idle 영상 생성 담당. 모든 모델을 싱글턴으로 캐싱 |
+| `backend/pipeline.py` | UI에 의존하지 않는 순수 AI 파이프라인. 대화 내역 기반 페르소나 분석(`analyze_persona` / `build_call_persona_prompt` / `parse_kakao_chat_tail`), LLM 응답 생성(Gemini 기본 + Ollama 폴백), TTS 음성 합성, SadTalker 영상 생성, idle 영상 생성 담당. 모든 모델을 싱글턴으로 캐싱 |
 | `backend/session_manager.py` | 세션 생명주기 관리. ThreadPoolExecutor(max_workers=1)로 GPU 작업 직렬화, 만료 세션 자동 정리 |
 | `frontend/` | React 18 + TS + Vite + Tailwind 모바일 SPA. `npm run build` 산출물(`frontend/dist/`)을 FastAPI가 서빙 |
 
@@ -83,7 +83,9 @@ SoCall/
 │  │  2. 세션 생성 (backend/session_manager.py)           │   │
 │  │                                                      │   │
 │  │  - 세션 디렉토리 생성, 파일 저장                     │   │
-│  │  - build_persona() → 페르소나 시스템 프롬프트 생성   │   │
+│  │  - analyze_persona() → 대화 내역 분석 후 동적 시스템 │   │
+│  │    프롬프트 생성 (best-effort, 실패 시 build_persona  │   │
+│  │    정적 폴백 — 세션 생성은 항상 성공)                │   │
 │  │  - generate_idle_videos() → idle 영상 3개 생성       │   │
 │  │    (저진폭 화이트노이즈 WAV + SadTalker)             │   │
 │  └──────────┬───────────────────────────────────────────┘   │
@@ -100,6 +102,11 @@ SoCall/
 │  │  └───────────────────────────────────┘               │   │
 │  │                                                      │   │
 │  │  상태 머신: IDLE ⇄ WAITING → PLAYING → IDLE          │   │
+│  │  (음성 모드) IDLE→LISTENING→WAITING→PLAYING→LISTENING │   │
+│  │  - 음성/텍스트 모드 토글 (Phase 6, Web Speech API)   │   │
+│  │  - 브라우저 `webkitSpeechRecognition` ko-KR 인식     │   │
+│  │  - 인식 텍스트는 기존 /api/message 로 전송 (백엔드   │   │
+│  │    무변경), 미지원 브라우저는 텍스트 모드로 폴백      │   │
 │  └──────────────────────────────────────────────────────┘   │
 │                                                             │
 │  ═══════════════════════════════════════════                 │
@@ -157,7 +164,7 @@ SoCall/
 
 | 메서드 | 경로 | 설명 |
 |--------|------|------|
-| `POST` | `/api/session` | 세션 생성 (사진, 음성, 대화내역 업로드, 선택적 Gemini api_key) |
+| `POST` | `/api/session` | 세션 생성 (사진, 음성, 대화내역 업로드, `name` 상대방 이름, 선택적 `my_name`·`api_key`). 응답에 `persona_analyzed`(bool)·`persona_provider`(enum\|null) 포함 |
 | `GET` | `/api/idle/{session_id}` | idle 영상 URL 목록 |
 | `POST` | `/api/message` | 사용자 메시지 전송 → 파이프라인 시작 |
 | `GET` | `/api/status/{session_id}/{job_id}` | 작업 상태 폴링 (`llm_provider` 포함) |

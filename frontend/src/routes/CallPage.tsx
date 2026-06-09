@@ -11,7 +11,17 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import * as api from '@/lib/api';
 import { connect as wsConnect, type WsHandle, type JobCompleteMessage } from '@/lib/ws';
+import { createRecognizer, isSpeechSupported, type SpeechHandle } from '@/lib/speech';
 import { useToast } from '@/components/Toast';
+
+// 입력 모드 — 텍스트(기존)와 음성(Phase 6, 핸즈프리).
+type InputMode = 'text' | 'voice';
+
+// 침묵으로 인식이 끝났을 때 재청취까지의 최소 간격 (타이트 무한루프 방지).
+const RELISTEN_MS = 400;
+// 연속 무발화(침묵) 재청취 한도 — 초과 시 텍스트 모드로 폴백. 어르신이 자리를 비운 경우
+// 마이크가 무한정 켜져 있지 않도록 하는 상한(대략 MAX_SILENT_CYCLES × (인식세션+0.4s)).
+const MAX_SILENT_CYCLES = 8;
 
 interface ChatMessage {
   id: number;
@@ -35,6 +45,12 @@ export default function CallPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
 
+  // ── 음성통화 모드 상태 (Phase 6) ──
+  const speechSupported = isSpeechSupported();
+  const [inputMode, setInputMode] = useState<InputMode>('text');
+  const [listening, setListening] = useState(false); // 마이크 청취 중(LISTENING) — 펄스 표시용
+  const [interimText, setInterimText] = useState(''); // 라이브 자막(중간 인식 결과)
+
   // ── 명령형 ref (렌더 비유발) ──
   const idleARef = useRef<HTMLVideoElement>(null);
   const idleBRef = useRef<HTMLVideoElement>(null);
@@ -54,6 +70,20 @@ export default function CallPage() {
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const audioSourceRef = useRef<AudioBufferSourceNode | null>(null);
+
+  // ── 음성통화 ref (렌더 비유발 · 비동기/이벤트 콜백에서 stale closure 회피) ──
+  const recognizerRef = useRef<SpeechHandle | null>(null);
+  const inputModeRef = useRef<InputMode>('text'); // 콜백에서 읽는 현재 모드(상태 미러)
+  const relistenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sawFinalRef = useRef(false); // 직전 인식 세션에서 최종 결과를 받았는지 (침묵 종료 판별)
+  const silentCyclesRef = useRef(0); // 연속 무발화 재청취 횟수 (상한 도달 시 텍스트 폴백)
+  // startListening 자기 자신을 타이머에서 재호출하기 위한 ref (useCallback 자기참조 의존성 회피).
+  const startListeningRef = useRef<() => void>(() => {});
+
+  // inputMode 상태를 ref 로 미러 — 이벤트/타이머 콜백이 항상 최신 모드를 읽도록.
+  useEffect(() => {
+    inputModeRef.current = inputMode;
+  }, [inputMode]);
 
   // ──────────────────────────────────────────────
   // 채팅
@@ -286,19 +316,29 @@ export default function CallPage() {
   }, [onWsMessage]);
 
   // ──────────────────────────────────────────────
-  // 전송 (call.js sendMessage 이식)
+  // 재청취 타이머 정리 (음성 모드)
   // ──────────────────────────────────────────────
-  const handleSend = useCallback(
-    (e: React.FormEvent) => {
-      e.preventDefault();
-      const text = input.trim();
-      if (!text || currentJobIdRef.current) return;
+  const clearRelisten = useCallback(() => {
+    if (relistenTimerRef.current !== null) {
+      clearTimeout(relistenTimerRef.current);
+      relistenTimerRef.current = null;
+    }
+  }, []);
 
-      // ★ 사용자 제스처 컨텍스트에서 동기 unlock (await 이전)
+  // ──────────────────────────────────────────────
+  // 전송 핵심 로직 (call.js sendMessage 이식). 폼 onSubmit·음성 최종결과 모두 이 함수를 거친다.
+  // ──────────────────────────────────────────────
+  const submitText = useCallback(
+    (raw: string) => {
+      const text = raw.trim();
+      if (!text || currentJobIdRef.current) return; // 빈 텍스트·작업 진행 중이면 무시(중복 작업 금지)
+
+      // ★ 사용자 제스처 컨텍스트에서 동기 unlock (await 이전) — 텍스트는 onSubmit, 음성은 모드 진입 제스처에서 unlock 됨.
       ensureAudioContext();
 
       appendMessage('user', text);
       setInput('');
+      setInterimText('');
       setLoading(true);
       setStatus('응답을 준비하고 있어요...');
       setSending(true);
@@ -319,8 +359,53 @@ export default function CallPage() {
         }
       })();
     },
-    [input, sessionId, ensureAudioContext, appendMessage, pollJobStatus, handleJobError],
+    [sessionId, ensureAudioContext, appendMessage, pollJobStatus, handleJobError],
   );
+
+  // 텍스트 폼 제출 → submitText 로 위임.
+  const handleSend = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      submitText(input);
+    },
+    [input, submitText],
+  );
+
+  // ──────────────────────────────────────────────
+  // 음성 청취 시작 (반-이중: 작업 진행 중·음성모드 아님이면 금지)
+  // ──────────────────────────────────────────────
+  const startListening = useCallback(() => {
+    if (inputModeRef.current !== 'voice') return;
+    if (currentJobIdRef.current) return; // 작업 진행 중에는 마이크 OFF (에코 방지 — FR-28)
+    if (!recognizerRef.current) return;
+    clearRelisten();
+    sawFinalRef.current = false;
+    setInterimText('');
+    recognizerRef.current.start(); // idempotent
+    // start() 가 InvalidStateError(엔진 winding down)로 실패하면 listening 이 false 로 남고
+    // onend 도 오지 않아 재청취 루프가 멈출 수 있다 → 짧게 후 재시도 (stall 방지).
+    if (!recognizerRef.current.isListening()) {
+      relistenTimerRef.current = setTimeout(() => {
+        relistenTimerRef.current = null;
+        startListeningRef.current();
+      }, RELISTEN_MS);
+      return;
+    }
+    setListening(true);
+    setStatus('듣고 있어요...');
+  }, [clearRelisten]);
+  // startListening 의 최신본을 ref 로 유지 (위 재시도 타이머가 자기참조 의존성 없이 호출).
+  useEffect(() => {
+    startListeningRef.current = startListening;
+  }, [startListening]);
+
+  // 음성 청취 중단 (재청취 타이머도 함께 정리).
+  const stopListening = useCallback(() => {
+    clearRelisten();
+    recognizerRef.current?.abort();
+    setListening(false);
+    setInterimText('');
+  }, [clearRelisten]);
 
   // ──────────────────────────────────────────────
   // 응답 영상 종료 → IDLE 복귀
@@ -333,7 +418,117 @@ export default function CallPage() {
     setStatus('연결됨');
     setSending(false);
     currentJobIdRef.current = null;
-  }, [stopAudio, swapToStandby]);
+
+    // 음성 모드면 응답 재생이 끝난 지금(반-이중: 재생 중에는 마이크 OFF) 다시 청취 시작.
+    if (inputModeRef.current === 'voice') {
+      startListening();
+    }
+  }, [stopAudio, swapToStandby, startListening]);
+  // handleResponseEnded 는 마운트 시 1회 addEventListener 되므로 ref 로 최신 핸들러를 유지 (onWsMessageRef 패턴).
+  const handleResponseEndedRef = useRef(handleResponseEnded);
+  useEffect(() => {
+    handleResponseEndedRef.current = handleResponseEnded;
+  }, [handleResponseEnded]);
+
+  // ──────────────────────────────────────────────
+  // 음성 인식 콜백 (recognizer 는 마운트 시 1회 생성 → ref 로 최신 콜백 위임, stale closure 회피)
+  // ──────────────────────────────────────────────
+  const onSpeechResult = useCallback(
+    (text: string, isFinal: boolean) => {
+      if (inputModeRef.current !== 'voice') return;
+      if (isFinal) {
+        if (currentJobIdRef.current) return; // 이미 작업 진행 중 → 중복 전송 방지
+        // 턴 종료: 인식 즉시 중단 후 텍스트와 동일 경로로 전송.
+        // stop() 대신 abort() — 버퍼 flush 로 2차 isFinal 이 들어와 중복 POST 되는 창을 닫는다(이미 text 확보).
+        sawFinalRef.current = true;
+        silentCyclesRef.current = 0; // 발화 성공 → 침묵 카운터 리셋
+        recognizerRef.current?.abort();
+        setListening(false);
+        setInterimText('');
+        submitText(text);
+      } else {
+        // 중간 결과 → 라이브 자막만 갱신.
+        setInterimText(text);
+      }
+    },
+    [submitText],
+  );
+
+  const onSpeechError = useCallback(
+    (err: string) => {
+      clearRelisten();
+      setListening(false);
+      setInterimText('');
+      if (err === 'not-allowed' || err === 'service-not-allowed') {
+        // 마이크 권한 거부 → 친절한 안내 후 텍스트 모드로 복귀 (루프 금지).
+        sawFinalRef.current = true; // onend 의 재청취를 막는다
+        setInputMode('text');
+        inputModeRef.current = 'text'; // 즉시 미러 (콜백이 최신 모드를 읽도록 — enableTextMode 와 일관)
+        setStatus('연결됨');
+        pushToast('마이크 사용이 허용되지 않았어요. 텍스트로 대화해요.', 'error');
+      } else if (err === 'no-speech' || err === 'aborted') {
+        // 침묵·중단 → onend 에서 재청취 로직이 처리하므로 조용히 무시.
+      } else {
+        // audio-capture / network 등 → 안내만, 재청취는 onend 가 판단.
+        pushToast('음성 인식에 문제가 있어요: ' + err, 'error');
+      }
+    },
+    [clearRelisten, pushToast],
+  );
+
+  const onSpeechEnd = useCallback(() => {
+    setListening(false);
+    // 최종 결과 없이 침묵으로 종료됐고, 여전히 음성모드·작업 없음이면 재청취 (대기 유지).
+    // 타이트 무한루프 방지를 위해 짧은 지연 후 재시작.
+    if (sawFinalRef.current) return;
+    if (inputModeRef.current !== 'voice') return;
+    if (currentJobIdRef.current) return;
+    // 연속 무발화 상한 도달 → 텍스트 모드로 폴백 (어르신이 자리를 비워 마이크가 무한정 켜지는 것 방지).
+    silentCyclesRef.current += 1;
+    if (silentCyclesRef.current >= MAX_SILENT_CYCLES) {
+      silentCyclesRef.current = 0;
+      setInputMode('text');
+      inputModeRef.current = 'text';
+      stopListening();
+      setStatus('연결됨');
+      pushToast('한동안 말씀이 없어 텍스트 모드로 바꿨어요. 음성을 다시 누르면 이어서 대화할 수 있어요.', 'info');
+      return;
+    }
+    clearRelisten();
+    relistenTimerRef.current = setTimeout(() => {
+      relistenTimerRef.current = null;
+      startListening();
+    }, RELISTEN_MS);
+  }, [clearRelisten, startListening, stopListening, pushToast]);
+
+  // 콜백 3종을 ref 로 묶어 recognizer 생성 시 한 번만 바인딩 (재생성 없이 최신 콜백 사용).
+  const speechCbRef = useRef({ onSpeechResult, onSpeechError, onSpeechEnd });
+  useEffect(() => {
+    speechCbRef.current = { onSpeechResult, onSpeechError, onSpeechEnd };
+  }, [onSpeechResult, onSpeechError, onSpeechEnd]);
+
+  // ──────────────────────────────────────────────
+  // 모드 토글 핸들러 (음성 진입 = 사용자 제스처 → AudioContext 동기 unlock)
+  // ──────────────────────────────────────────────
+  const enableVoiceMode = useCallback(() => {
+    if (!speechSupported) return;
+    // ★ 사용자 제스처 안에서 동기 unlock (iOS 자동재생 보장 — handleSend 와 동일 패턴)
+    ensureAudioContext();
+    silentCyclesRef.current = 0; // 음성 모드 재진입 시 침묵 카운터 리셋
+    setInputMode('voice');
+    inputModeRef.current = 'voice'; // 즉시 미러 (아래 startListening 이 최신 모드를 읽도록)
+    // 작업 진행 중이 아니면 즉시 청취 시작 (재생 중이면 handleResponseEnded 가 이어받음).
+    if (!currentJobIdRef.current) {
+      startListening();
+    }
+  }, [speechSupported, ensureAudioContext, startListening]);
+
+  const enableTextMode = useCallback(() => {
+    setInputMode('text');
+    inputModeRef.current = 'text';
+    stopListening();
+    setStatus('연결됨');
+  }, [stopListening]);
 
   // ──────────────────────────────────────────────
   // 라이프사이클: 단일 useEffect (idle 로드 + WS 연결 + history)
@@ -358,12 +553,25 @@ export default function CallPage() {
     idleA?.addEventListener('ended', idleEndedHandler);
     idleB?.addEventListener('ended', idleEndedHandler);
 
-    // 응답 영상 ended
+    // 응답 영상 ended → ref 핸들러로 최신 콜백 사용 (음성 재청취 로직 포함).
     const responseVideo = responseRef.current;
-    responseVideo?.addEventListener('ended', handleResponseEnded);
+    const onResponseEnded = () => handleResponseEndedRef.current();
+    responseVideo?.addEventListener('ended', onResponseEnded);
 
     // WS 연결 (idempotent 핸들). ref 핸들러를 통해 최신 콜백 사용.
     wsHandleRef.current = wsConnect(sessionId, (msg) => onWsMessageRef.current(msg));
+
+    // 음성 인식기 마운트 시 1회 생성 (StrictMode 이중 마운트에도 중복 생성 방지 — cleanup 에서 abort).
+    // 콜백은 speechCbRef 를 통해 최신본을 사용한다.
+    if (speechSupported && !recognizerRef.current) {
+      recognizerRef.current = createRecognizer({
+        lang: 'ko-KR',
+        interimResults: true,
+        onResult: (text, isFinal) => speechCbRef.current.onSpeechResult(text, isFinal),
+        onError: (err) => speechCbRef.current.onSpeechError(err),
+        onEnd: () => speechCbRef.current.onSpeechEnd(),
+      });
+    }
 
     // idle 영상 blob 로드 → 재생, history 로드
     void (async () => {
@@ -400,15 +608,25 @@ export default function CallPage() {
       }
     })();
 
-    // ── cleanup: ws/interval/blob/audio 모두 정리 ──
+    // ── cleanup: ws/interval/blob/audio/recognizer 모두 정리 ──
     return () => {
       cancelled = true;
       idleA?.removeEventListener('ended', idleEndedHandler);
       idleB?.removeEventListener('ended', idleEndedHandler);
-      responseVideo?.removeEventListener('ended', handleResponseEnded);
+      responseVideo?.removeEventListener('ended', onResponseEnded);
 
       stopPolling();
       stopAudio();
+
+      // 음성 인식기 중단 + 재청취 타이머 정리 (StrictMode-safe).
+      if (relistenTimerRef.current !== null) {
+        clearTimeout(relistenTimerRef.current);
+        relistenTimerRef.current = null;
+      }
+      if (recognizerRef.current) {
+        recognizerRef.current.abort();
+        recognizerRef.current = null;
+      }
 
       if (wsHandleRef.current) {
         wsHandleRef.current.close();
@@ -437,12 +655,13 @@ export default function CallPage() {
   // ──────────────────────────────────────────────
   const handleEndCall = useCallback(() => {
     stopAudio();
+    stopListening(); // 음성 인식·재청취 타이머 정리
     if (wsHandleRef.current) {
       wsHandleRef.current.close();
       wsHandleRef.current = null;
     }
     navigate('/');
-  }, [navigate, stopAudio]);
+  }, [navigate, stopAudio, stopListening]);
 
   // ──────────────────────────────────────────────
   // 렌더 (call.html 레이아웃을 Tailwind 로 이식)
@@ -523,29 +742,85 @@ export default function CallPage() {
         ))}
       </div>
 
-      {/* 입력 영역 */}
-      <form
-        onSubmit={handleSend}
-        className="flex items-center gap-2 px-4 py-3 bg-white border-t border-slate-200"
-      >
-        <input
-          type="text"
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="말씀을 입력하세요..."
-          autoComplete="off"
-          enterKeyHint="send"
-          className="flex-1 min-w-0 px-4 py-2.5 rounded-full bg-slate-100 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-300"
-        />
-        <button
-          type="submit"
-          disabled={sending || !input.trim()}
-          aria-label="전송"
-          className="flex-shrink-0 w-11 h-11 rounded-full bg-socall-gradient text-white flex items-center justify-center shadow-glow-sm disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
+      {/* 모드 토글 (음성/텍스트) — 음성 미지원 브라우저에서는 토글 숨김(텍스트 고정). */}
+      {speechSupported && (
+        <div className="flex items-center justify-center gap-2 px-4 pt-3 bg-white border-t border-slate-200">
+          <button
+            type="button"
+            onClick={enableVoiceMode}
+            aria-pressed={inputMode === 'voice'}
+            className={`px-4 py-1.5 rounded-full text-sm font-medium transition-colors ${
+              inputMode === 'voice'
+                ? 'bg-indigo-600 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            🎤 음성
+          </button>
+          <button
+            type="button"
+            onClick={enableTextMode}
+            aria-pressed={inputMode === 'text'}
+            className={`px-4 py-1.5 rounded-full text-sm font-medium transition-colors ${
+              inputMode === 'text'
+                ? 'bg-indigo-600 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            ⌨️ 텍스트
+          </button>
+        </div>
+      )}
+
+      {/* 입력 영역 — 음성 모드면 마이크 패널, 그 외(미지원 포함) 텍스트 입력폼 */}
+      {speechSupported && inputMode === 'voice' ? (
+        <div className="flex flex-col items-center gap-3 px-4 py-5 bg-white border-t border-slate-200">
+          {/* 펄스 마이크 인디케이터 — 청취 중에만 ping 애니메이션 */}
+          <div className="relative flex items-center justify-center w-16 h-16">
+            {listening && (
+              <span className="absolute inline-flex w-full h-full rounded-full bg-indigo-400 opacity-60 animate-ping" />
+            )}
+            <span
+              className={`relative inline-flex items-center justify-center w-14 h-14 rounded-full text-2xl ${
+                listening
+                  ? 'bg-socall-gradient text-white shadow-glow animate-pulse'
+                  : 'bg-slate-200 text-slate-500'
+              }`}
+            >
+              🎤
+            </span>
+          </div>
+          {/* 라이브 자막 — 중간 인식 결과 */}
+          <p className="min-h-[1.5rem] text-center text-base text-slate-800 break-words">
+            {interimText}
+          </p>
+          {/* 어르신 친화 안내 문구 */}
+          <p className="text-center text-sm text-slate-400">말씀하시면 자동으로 전달돼요</p>
+        </div>
+      ) : (
+        <form
+          onSubmit={handleSend}
+          className="flex items-center gap-2 px-4 py-3 bg-white border-t border-slate-200"
         >
-          ▶
-        </button>
-      </form>
+          <input
+            type="text"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder="말씀을 입력하세요..."
+            autoComplete="off"
+            enterKeyHint="send"
+            className="flex-1 min-w-0 px-4 py-2.5 rounded-full bg-slate-100 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-300"
+          />
+          <button
+            type="submit"
+            disabled={sending || !input.trim()}
+            aria-label="전송"
+            className="flex-shrink-0 w-11 h-11 rounded-full bg-socall-gradient text-white flex items-center justify-center shadow-glow-sm disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
+          >
+            ▶
+          </button>
+        </form>
+      )}
 
       {/* 통화 종료 */}
       <div className="px-4 pb-4 bg-white">
