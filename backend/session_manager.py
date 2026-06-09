@@ -9,19 +9,27 @@ import os
 import shutil
 import time
 import uuid
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import Lock
 
-from config import SESSION_DIR, IDLE_VIDEO_COUNT
+from config import SESSION_DIR, IDLE_VIDEO_COUNT, PERSONA_ANALYSIS_MAX_CHARS
 from pipeline import (
     build_persona,
+    build_call_persona_prompt,
+    analyze_persona,
+    parse_kakao_chat_tail,
+    PersonaAnalysis,
+    LLMError,
     generate_response,
     synthesize_voice,
     animate_avatar,
     generate_idle_videos,
     AvatarError,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -48,6 +56,13 @@ class Session:
     created_at: float = field(default_factory=time.time)
     # in-memory 전용: 디스크(SESSION_DIR)·로그·API 응답에 절대 기록하지 않음 (DR-3).
     api_key: str | None = None
+    # ── Phase 7 페르소나 분석 (모두 in-memory 전용, DR-6/7/8) ──
+    name: str = ""                         # 상대방(아바타) 이름
+    my_name: str = ""                      # 나(노인 사용자) 이름
+    persona_fields: dict | None = None     # 분석된 other_persona (응답·디스크·로그 미기록)
+    my_persona_fields: dict | None = None  # 분석된 my_persona (있을 때만)
+    persona_provider: str | None = None    # "gemini"|"ollama"|None(정적 폴백)
+    persona_analyzed: bool = False         # True=분석 성공, False=정적 폴백
 
 
 class SessionManager:
@@ -63,17 +78,23 @@ class SessionManager:
         ref_audio_data: bytes,
         chat_history: str,
         api_key: str | None = None,
+        name: str = "",
+        my_name: str = "",
     ) -> Session:
         """새 세션을 생성하고 파일을 저장합니다.
 
-        주의: api_key 는 Session 에 in-memory 로만 보관하며,
-        source.jpg/ref_audio.wav 등 어떤 파일에도 기록하지 않습니다 (DR-3).
+        대화 내역을 분석해(analyze_persona) 통화용 시스템 프롬프트를 동적 구성합니다.
+        분석은 best-effort 이며 어떤 실패도 세션 생성을 막지 않습니다 — 실패 시
+        기존 정적 build_persona 로 안전 폴백합니다 (PRD FR-35, TRD §12).
+
+        주의: api_key·대화 원문·분석 페르소나 JSON·name/my_name 은 Session 에 in-memory
+        로만 보관하며, source.jpg/ref_audio.wav 등 어떤 파일에도 기록하지 않습니다 (DR-6/7/8).
         """
         session_id = uuid.uuid4().hex[:12]
         session_dir = os.path.join(SESSION_DIR, session_id)
         os.makedirs(session_dir, exist_ok=True)
 
-        # 파일 저장
+        # 파일 저장 (대화 원문·api_key·name/my_name 은 디스크 미기록)
         image_path = os.path.join(session_dir, "source.jpg")
         audio_path = os.path.join(session_dir, "ref_audio.wav")
         with open(image_path, "wb") as f:
@@ -81,7 +102,39 @@ class SessionManager:
         with open(audio_path, "wb") as f:
             f.write(ref_audio_data)
 
-        persona = build_persona(chat_history)
+        # 대화 내역 정규화(카카오 머리말 제거 + 말미 컷) — 서버 단일 출처(TRD §12.0)
+        cleaned = parse_kakao_chat_tail(chat_history, PERSONA_ANALYSIS_MAX_CHARS)
+
+        # 기본값 = 정적 폴백
+        persona = build_persona(cleaned)
+        persona_fields = None
+        my_persona_fields = None
+        persona_provider = None
+        persona_analyzed = False
+
+        if cleaned and name:  # name 빈값이면 분석 생략(정적 폴백, 422 회귀 방지)
+            try:
+                analysis = analyze_persona(
+                    cleaned, name=name, my_name=my_name or None, api_key=api_key
+                )
+                other = self._extract_other_fields(analysis)
+                if other is not None:
+                    persona = build_call_persona_prompt(analysis)
+                    persona_fields = other
+                    my_persona_fields = analysis.my_persona
+                    persona_provider = analysis.provider
+                    persona_analyzed = True
+                # other is None → persona 는 정적 폴백값 유지
+            except LLMError:
+                pass  # 정적 폴백 (메시지 로깅 안 함 — 키/원문 노출 차단)
+            except Exception:
+                pass  # 어떤 예외도 세션 생성을 막지 못함
+
+        # 관찰 로그: persona_analyzed(bool)·persona_provider(enum)만 — 자유 텍스트 인자 금지
+        logger.info(
+            "session %s persona analyzed=%s provider=%s",
+            session_id, persona_analyzed, persona_provider or "static",
+        )
 
         session = Session(
             session_id=session_id,
@@ -90,10 +143,36 @@ class SessionManager:
             source_image=image_path,
             ref_audio=audio_path,
             api_key=api_key,
+            name=name,
+            my_name=my_name,
+            persona_fields=persona_fields,
+            my_persona_fields=my_persona_fields,
+            persona_provider=persona_provider,
+            persona_analyzed=persona_analyzed,
         )
         with self._lock:
             self._sessions[session_id] = session
         return session
+
+    @staticmethod
+    def _extract_other_fields(analysis: PersonaAnalysis) -> dict | None:
+        """분석 결과의 최소 유효성을 검사합니다. None 반환 시 호출부가 정적 폴백.
+
+        - raw 존재(JSON 파싱 실패) → None
+        - other_persona 가 dict 아님 → None
+        - 핵심 말투 필드가 전부 비어 있음 → None
+        """
+        if analysis.raw is not None:
+            return None
+        other = analysis.other_persona
+        if not isinstance(other, dict):
+            return None
+        if not any(
+            other.get(k)
+            for k in ("speech_level", "sentence_style", "vocabulary_examples", "summary")
+        ):
+            return None
+        return other
 
     def get_session(self, session_id: str) -> Session | None:
         with self._lock:

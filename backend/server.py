@@ -51,21 +51,31 @@ async def create_session(
     photo: UploadFile = File(...),
     audio: UploadFile = File(...),
     chat_history: str = Form(...),
+    name: str = Form(""),              # 상대방(아바타) 이름 — 선택(빈값→정적 폴백, 422 회귀 방지)
+    my_name: str = Form(""),           # 나의 이름 — 선택(이중 분석 트리거)
     api_key: str | None = Form(None),  # 선택 입력: Gemini 키 (in-memory 전용, 미응답)
 ):
-    """세션 생성 + idle 영상 생성"""
+    """세션 생성 + 페르소나 분석 + idle 영상 생성"""
     photo_data = await photo.read()
     audio_data = await audio.read()
 
-    # 주의: api_key 는 manager 로만 전달되어 Session 에 in-memory 보관됨.
-    # 응답·로그·디스크에 절대 포함하지 않음 (DR-3).
-    session = manager.create_session(photo_data, audio_data, chat_history, api_key=api_key)
+    # 주의: api_key·대화 원문·분석 페르소나·name/my_name 은 manager 로만 전달되어 Session 에
+    # in-memory 보관됨. 응답·로그·디스크에 절대 포함하지 않음 (DR-6/7/8).
+    session = manager.create_session(
+        photo_data, audio_data, chat_history,
+        api_key=api_key, name=name.strip(), my_name=my_name.strip(),
+    )
 
     # idle 영상 생성 (동기, GPU 작업이므로 스레드에서 실행)
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(None, manager.generate_idle, session.session_id)
 
-    return JSONResponse({"session_id": session.session_id})
+    # 분석 메타만 노출 — 페르소나 요약·어휘 인용·대화 원문은 미포함 (DR-6/7).
+    return JSONResponse({
+        "session_id": session.session_id,
+        "persona_analyzed": session.persona_analyzed,
+        "persona_provider": session.persona_provider,
+    })
 
 
 @app.get("/api/idle/{session_id}")

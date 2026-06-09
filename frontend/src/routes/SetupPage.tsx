@@ -1,11 +1,13 @@
-// 설정/업로드 화면 (upload.html 이식). WIREFRAMES §2.
-// photo + audio + chat_history + KeyInput → FormData multipart POST /api/session → /call/:id.
+// 설정/업로드 화면 (upload.html 이식). WIREFRAMES §2 / §6(Phase 7).
+// photo + audio + 대화 상대(name/my_name) + chat_history(붙여넣기/.txt 첨부) + KeyInput
+// → FormData multipart POST /api/session → /call/:id.
 
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import KeyInput from '@/components/KeyInput';
 import { createSession } from '@/lib/api';
 import { getApiKey } from '@/lib/keyStore';
+import { parseKakaoChatTail, MAX_CHAT_CHARS } from '@/lib/chatFile';
 import { useToast } from '@/components/Toast';
 
 export default function SetupPage() {
@@ -15,9 +17,13 @@ export default function SetupPage() {
   const [photo, setPhoto] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string>('');
   const [audio, setAudio] = useState<File | null>(null);
+  const [name, setName] = useState('');        // 상대방(아바타) 이름 — 필수
+  const [myName, setMyName] = useState('');     // 나의 이름 — 선택
   const [chatHistory, setChatHistory] = useState('');
+  const [chatFileName, setChatFileName] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const chatFileInputRef = useRef<HTMLInputElement>(null);
 
   // 사진 선택 → FileReader 미리보기 (upload.html 이식).
   const onPhotoChange = (file: File | null) => {
@@ -29,6 +35,23 @@ export default function SetupPage() {
     const reader = new FileReader();
     reader.onload = (ev) => setPhotoPreview((ev.target?.result as string) ?? '');
     reader.readAsDataURL(file);
+  };
+
+  // .txt 대화 파일 첨부 → utf-8 텍스트 읽기 → 머리말 정리/말미 컷 → textarea 채움(이후 편집 가능).
+  const onChatFileChange = (file: File | null) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const raw = (ev.target?.result as string) ?? '';
+      setChatHistory(parseKakaoChatTail(raw, MAX_CHAT_CHARS));
+      setChatFileName(file.name);
+    };
+    reader.onerror = () => {
+      pushToast('대화 파일을 읽지 못했습니다. 다른 파일을 시도해 주세요.', 'error');
+    };
+    reader.readAsText(file, 'utf-8');
+    // 같은 파일 재첨부 허용 (onChange 재발화)
+    if (chatFileInputRef.current) chatFileInputRef.current.value = '';
   };
 
   const onSubmit = async (e: FormEvent) => {
@@ -43,8 +66,12 @@ export default function SetupPage() {
       setError('목소리 샘플을 선택해 주세요.');
       return;
     }
+    if (!name.trim()) {
+      setError('상대방 이름을 입력해 주세요.');
+      return;
+    }
     if (!chatHistory.trim()) {
-      setError('대화 내역을 입력해 주세요.');
+      setError('대화 내역을 입력하거나 파일을 첨부해 주세요.');
       return;
     }
 
@@ -53,7 +80,11 @@ export default function SetupPage() {
       const fd = new FormData();
       fd.append('photo', photo);
       fd.append('audio', audio);
-      fd.append('chat_history', chatHistory);
+      // 제출 시 1회 정규화(붙여넣은 머리말 정리·말미 컷). 첨부 경로는 이미 파싱돼 no-op.
+      fd.append('chat_history', parseKakaoChatTail(chatHistory, MAX_CHAT_CHARS));
+      fd.append('name', name.trim());
+      const trimmedMyName = myName.trim();
+      if (trimmedMyName) fd.append('my_name', trimmedMyName);
       // 키는 keyStore 단일 출처에서 가져온다(KeyInput 이 저장).
       const apiKey = getApiKey();
       if (apiKey) fd.append('api_key', apiKey);
@@ -109,16 +140,69 @@ export default function SetupPage() {
           </label>
         </div>
 
-        {/* 대화 내역 */}
+        {/* 대화 상대 (이름 2단) */}
+        <div className="rounded-2xl bg-white border border-slate-200 p-4 shadow-soft-sm space-y-3">
+          <span className="block text-xs font-semibold uppercase tracking-wide text-slate-400">대화 상대</span>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-500">
+                상대방 이름 <span className="text-red-500">*</span>
+              </span>
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="예: 손주"
+                className="w-full bg-slate-50 border-[1.5px] border-slate-200 rounded-xl px-3 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:border-indigo-500 focus:bg-white transition-colors"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-500">나의 이름 (선택)</span>
+              <input
+                value={myName}
+                onChange={(e) => setMyName(e.target.value)}
+                placeholder="예: 할머니"
+                className="w-full bg-slate-50 border-[1.5px] border-slate-200 rounded-xl px-3 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:border-indigo-500 focus:bg-white transition-colors"
+              />
+            </label>
+          </div>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            상대방은 아바타가 흉내 낼 인물입니다. 나의 이름을 넣으면 대화에서 화자를 구분하고,
+            아바타가 당신을 그 이름으로 부릅니다.
+          </p>
+        </div>
+
+        {/* 대화 내역 (붙여넣기 + .txt 첨부) */}
         <div className="rounded-2xl bg-white border border-slate-200 p-4 shadow-soft-sm space-y-2">
-          <span className="block text-xs font-semibold uppercase tracking-wide text-slate-400">대화 내역</span>
+          <div className="flex items-center justify-between">
+            <span className="block text-xs font-semibold uppercase tracking-wide text-slate-400">대화 내역</span>
+            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-600 hover:text-indigo-500 cursor-pointer">
+              <input
+                ref={chatFileInputRef}
+                type="file"
+                accept=".txt,text/plain"
+                hidden
+                onChange={(e) => onChatFileChange(e.target.files?.[0] ?? null)}
+              />
+              <span aria-hidden>📎</span>
+              <span>.txt 첨부</span>
+            </label>
+          </div>
           <textarea
             value={chatHistory}
-            onChange={(e) => setChatHistory(e.target.value)}
+            onChange={(e) => {
+              setChatHistory(e.target.value);
+              if (chatFileName) setChatFileName('');
+            }}
             rows={6}
-            placeholder="카카오톡 대화 내보내기 등..."
+            placeholder="카카오톡 대화 .txt 를 첨부하거나 대화 내용을 붙여넣어 주세요."
             className="w-full bg-slate-50 border-[1.5px] border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:border-indigo-500 focus:bg-white transition-all resize-none leading-relaxed"
           />
+          {(chatFileName || chatHistory) && (
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span className="truncate">{chatFileName ? `📎 ${chatFileName}` : ''}</span>
+              <span className="flex-shrink-0">{chatHistory.length.toLocaleString()}자</span>
+            </div>
+          )}
         </div>
 
         {/* Gemini 키 (선택) */}
@@ -129,7 +213,7 @@ export default function SetupPage() {
           disabled={loading}
           className="w-full py-3.5 rounded-2xl bg-socall-gradient text-white font-semibold text-sm shadow-glow hover:opacity-90 active:scale-[.98] disabled:opacity-50 disabled:active:scale-100 transition-all"
         >
-          {loading ? '준비 중... (idle 영상 생성)' : '통화 시작'}
+          {loading ? '준비 중... (페르소나 분석 · idle 영상 생성)' : '통화 시작'}
         </button>
 
         {error && (

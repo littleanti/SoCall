@@ -67,6 +67,9 @@ def _resolve_ollama_base_url():
 # Ollama 접속 base_url (OLLAMA_HOST 환경변수와 무관하게 항상 유효한 접속 대상).
 OLLAMA_BASE_URL = _resolve_ollama_base_url()
 
+# 페르소나 분석 입력 상한(단일 출처). 프론트 MAX_CHAT_CHARS 와 동일하게 유지한다(TRD §12).
+PERSONA_ANALYSIS_MAX_CHARS = 6000
+
 # 프론트 빌드 산출물 (REPO_ROOT 기준 — frontend는 backend의 형제)
 # 주의: 디렉터리는 Phase 2에서 생성됨. 여기서는 상수만 정의.
 DIST_DIR = os.path.join(REPO_ROOT, "frontend", "dist")

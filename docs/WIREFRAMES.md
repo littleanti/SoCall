@@ -148,3 +148,40 @@ LOADING → IDLE ⇄ WAITING → PLAYING → IDLE
 - `components/Toast.tsx`, `components/KeyInput.tsx`는 persora 컴포넌트 구조 참조.
 - Tailwind 토큰(인디고/슬레이트, rounded-2xl, soft shadow)은 persora `index.css`/`tailwind.config.js`에서 차용.
 - 기존 `static/style.css`의 통화 화면 레이아웃(전면 영상 + 하단 입력)은 Tailwind로 재구성하되 동작은 동일하게 유지.
+
+## 6. 라우트 1 — 설정 / 업로드 (`/`, SetupPage) — Phase 7 갱신
+
+> §2 의 SetupPage 를 갱신한다. **이름 입력(상대방 필수 / 나 선택)·대화 내역 `.txt` 파일 첨부** 신규 추가. 사진/음성/Gemini 키 카드는 유지. 상세: PRD §4.8, PERSONA.md §9.
+
+카드 배치 순서(모바일 우선 단일 컬럼): ① 인물 사진 → ② 목소리 샘플 → ③ **대화 상대(이름 2단)** → ④ **대화 내역(textarea + .txt 첨부)** → ⑤ Gemini 키 → ⑥ 통화 시작. 이름 카드를 대화 내역 바로 위에 두어 "누구의 대화인지" 선언 후 내용을 넣는 흐름.
+
+```
+┌──────────────────────────────────────────────┐
+│  ┌─ 대화 상대 ────────────────────────────┐  │  ← 신규(이름 2단, grid-cols-2)
+│  │  상대방 이름 *        나의 이름 (선택)   │  │
+│  │  [ 예: 손주      ]   [ 예: 할머니    ]   │  │  name=other_persona(자식·손주·친구) / my_name=노인 사용자(화자·호칭)
+│  │  ⓘ 상대방은 아바타가 흉내 낼 인물입니다. │  │  ← persora 라벨 반전 주의 안내
+│  │     나의 이름을 넣으면 화자를 구분하고,   │  │
+│  │     아바타가 당신을 그 이름으로 부릅니다. │  │
+│  └────────────────────────────────────────┘  │
+│  ┌─ 대화 내역 ──────────────────[ 📎.txt 첨부 ]┐│  ← 신규: 우상단 파일 첨부(accept=.txt)
+│  │  [ 카카오톡 대화 .txt 첨부 또는 붙여넣기 ]  ││  ← textarea(붙여넣기·첨부 모두 chatHistory로 수렴)
+│  │  [ 첨부 후에도 직접 수정 가능            ]  ││
+│  │                              📎 chat.txt   ││  ← 파일명(좌) + 길이(우) 피드백
+│  │                                   1,234자  ││
+│  └────────────────────────────────────────┘  │
+└──────────────────────────────────────────────┘
+```
+
+스타일 토큰(기존 일관 유지):
+- 카드: `rounded-2xl bg-white border border-slate-200 p-4 shadow-soft-sm`
+- 카드 제목 라벨: `text-xs font-semibold uppercase tracking-wide text-slate-400`
+- 이름 input 라벨(persora 톤): `text-xs font-medium text-slate-500`, 필수 표식 `*` = `text-red-500`
+- input: `bg-slate-50 border-[1.5px] border-slate-200 rounded-xl px-3 py-2.5 text-sm … focus:border-indigo-500 focus:bg-white`
+- .txt 첨부 버튼: `inline-flex items-center gap-1.5 text-xs font-medium text-indigo-600 hover:text-indigo-500 cursor-pointer`(아이콘 + ".txt 첨부", `<input type="file" accept=".txt,text/plain" hidden>`)
+
+상호작용:
+- .txt 첨부 → `FileReader.readAsText(file,'utf-8')` → `parseKakaoChatTail(raw, MAX_CHAT_CHARS)` → textarea(`chatHistory`) 채움 + 파일명 표시. 채운 뒤 직접 편집 가능(state 단일 출처). 읽기 실패 → "대화 파일을 읽지 못했습니다. 다른 파일을 시도해 주세요."(CP949 깨짐 포함 동일 안내).
+- 붙여넣기 → 원문 유지, **제출 시 1회** `parseKakaoChatTail` 일괄 정규화(편집 중 머리말 깜빡임/커서 점프 방지).
+- 제출 검증 순서: photo → audio → **name(상대방, 필수, 클라이언트 검증)** → chatHistory(필수). `my_name` 빈값이면 FormData 미append(서버 단일 분석).
+- 제출 → `FormData`(photo/audio/chat_history/name/[my_name]/[api_key]) → `POST /api/session` → 성공 시 `navigate('/call/'+session_id)`. (응답의 `persona_analyzed`/`persona_provider` 는 표시 안 함 — 통화 화면 LLM 뱃지로 충분.)

@@ -360,3 +360,120 @@ POST /api/transcribe   (audio chunk/blob) → { text }   # 또는 WS 스트리�
 - 에코/하울링: 스피커 출력이 마이크로 재유입 → 응답 재생 중 청취 중단(half-duplex) 기본.
 - GPU 경합: Whisper + TTS + SadTalker가 단일 GPU·`max_workers=1`을 공유 → 지연 누적. STT 분리 워커/큐 검토.
 - 프라이버시: 음성 원본·전사 텍스트의 저장/전송 범위를 DR 원칙(in-memory·로그 금지)에 맞춰 정의.
+
+## 12. Phase 7 — 페르소나 분석 인터페이스 계약 (대화 내역 → 통화 프롬프트)
+
+> persora 탭 1 방법론 이식. 신규 심볼은 모두 `backend/pipeline.py` 에 추가하고, `session_manager.create_session` 에서 분석→통화 프롬프트 빌드를 거쳐 기존 `Session.persona`(문자열) 의미를 **불변**으로 유지한다(생성 방법만 정적→동적 교체). `_run_pipeline → generate_response(session.persona, …)` 통화 경로는 **무수정**. 단일 참조: `docs/PERSONA.md`.
+
+### 12.0 설계 결정 (적대적 검토 후 확정)
+- **분석 실행기는 기존 `generate_response` 를 재사용한다(별도 `_invoke_single` 미도입).** 이유: Gemini→Ollama 라우팅·에러 분류·폴백 로직을 한 곳에 유지(중복 포크 제거). 분석 프롬프트는 `user_text` 자리에 들어가 `ChatPromptTemplate.invoke({"input": ...})` 의 **값**으로 바인딩되므로, 대화/JSON 안의 `{`,`}` 문자가 템플릿 변수로 오인되지 않음을 검증함.
+- **분석 입력 컷은 서버 단일 출처.** `PERSONA_ANALYSIS_MAX_CHARS = 6000` 을 `config.py` 에 둔다. 프론트 `MAX_CHAT_CHARS`(=6000, UX 미리보기용)와 값을 일치시켜 이중 컷 혼란을 제거한다. 서버는 방어적으로 항상 재슬라이스(`parse_kakao_chat_tail(chat_history, PERSONA_ANALYSIS_MAX_CHARS)`).
+- **`name` 은 `Form("")`(선택) 으로 둔다.** 필수(`Form(...)`)로 하면 점진 배포 시 422 회귀. 빈 `name` 이면 분석을 건너뛰고 정적 폴백(`if cleaned and name:` 게이트). 프론트는 클라이언트단에서 `name` 을 필수 검증.
+
+### 12.1 `backend/config.py` 추가
+```python
+PERSONA_ANALYSIS_MAX_CHARS = 6000   # 분석 입력 상한(단일 출처). 프론트 MAX_CHAT_CHARS 와 동일.
+```
+
+### 12.2 `backend/pipeline.py` — 신규 심볼 (시그니처 계약)
+```python
+PERSONA_FIELDS: list[str]            # persora 11개 키 (JSON 계약 보존)
+
+ANALYSIS_SYSTEM: str                 # JSON 스키마로만 출력, JSON 외 텍스트/코드블록/<think> 금지.
+                                     # generate_response 의 persona_prompt(system) 자리에 주입
+
+def parse_kakao_chat_tail(raw_text: str, max_chars: int = PERSONA_ANALYSIS_MAX_CHARS) -> str
+    # CRLF→LF 정규화 → 카카오 export 머리말 제거 → 말미 max_chars 컷(줄 중간 절단 회피) → trim.
+
+def build_persona_analysis_prompt(conversation: str, name: str, my_name: str | None = None) -> str
+    # my_name 有 → 이중({other_persona, my_persona}), 無 → 단일(평면 {필드들}).
+
+def extract_json(text: str) -> dict
+    # <think> 선제거 → ```json 펜스 제거 → 첫 균형 {...} 블록(문자열-인식) → 전체 파싱 → {"raw": text}
+
+def speech_summary(p: dict) -> str
+    # 페르소나 dict → 시스템 프롬프트 삽입용 말투 요약(경어/어미·vocab[:8]·문장 스타일·이모지·습관·감정·관계)
+
+def analyze_persona(conversation, name, my_name=None, api_key=None) -> PersonaAnalysis
+    # generate_response(user_text=prompt, persona_prompt=ANALYSIS_SYSTEM, conversation_history=None, api_key)
+    # → extract_json → _normalize_persona_payload. LLMError 는 전파(호출부가 정적 폴백).
+
+def build_call_persona_prompt(analysis: PersonaAnalysis) -> str
+    # other_persona + speech_summary + 도메인 규칙(2문장·TTS친화·my_name 호명·AI 비공개·지어내기 금지)
+
+@dataclass
+class PersonaAnalysis:
+    other_persona: dict; my_persona: dict | None; name: str; my_name: str | None
+    raw: str | None = None; provider: str | None = None
+
+def _normalize_persona_payload(data: dict, has_my: bool) -> tuple[dict, dict | None]
+```
+유지(무변경): `build_persona`(정적, 폴백 경로 보존), `generate_response`, `_invoke_chain`, `_build_chain_messages`, `_classify_llm_error`.
+
+### 12.3 `backend/session_manager.py` 계약 변경
+```python
+@dataclass
+class Session:
+    # …기존 필드 유지… api_key
+    name: str = ""
+    my_name: str = ""
+    persona_fields: dict | None = None        # other_persona
+    my_persona_fields: dict | None = None
+    persona_provider: str | None = None        # "gemini"|"ollama"|None(정적 폴백)
+    persona_analyzed: bool = False
+
+def create_session(self, source_image_data, ref_audio_data, chat_history,
+                   api_key=None, name="", my_name="") -> Session
+```
+**create_session 본문 계약(graceful degrade, 절대 세션 실패 금지):**
+```python
+cleaned = parse_kakao_chat_tail(chat_history, PERSONA_ANALYSIS_MAX_CHARS)
+persona = build_persona(cleaned)        # 기본값 = 정적 폴백
+if cleaned and name:                    # name 빈값이면 분석 생략(422 회귀 방지)
+    try:
+        analysis = analyze_persona(cleaned, name=name, my_name=my_name or None, api_key=api_key)
+        other = _extract_other_fields(analysis)   # raw/dict아님/핵심필드 전무 → None
+        if other is not None:
+            persona = build_call_persona_prompt(analysis)
+            persona_fields = other; my_persona_fields = analysis.my_persona
+            persona_provider = analysis.provider; persona_analyzed = True
+    except LLMError:
+        pass        # 정적 폴백(메시지 로깅 안 함)
+    except Exception:
+        pass        # 어떤 예외도 세션 생성을 막지 못함
+# 관찰 로그: persona_analyzed(bool)·persona_provider(enum)만
+```
+순서 보장: 분석은 `create_session` 내부 동기 완료 → server.py 가 반환 후 `generate_idle`(GPU) 실행하므로 자연히 idle 영상 이전에 끝난다. `_run_pipeline` 무변경.
+
+### 12.4 `backend/server.py` — `/api/session` 계약
+```python
+@app.post("/api/session")
+async def create_session(photo=File(...), audio=File(...), chat_history=Form(...),
+                         name: str = Form(""), my_name: str = Form(""),
+                         api_key: str | None = Form(None)):
+    session = manager.create_session(photo_data, audio_data, chat_history,
+                                     api_key=api_key, name=name.strip(), my_name=my_name.strip())
+    await loop.run_in_executor(None, manager.generate_idle, session.session_id)
+    return JSONResponse({"session_id": session.session_id,
+                         "persona_analyzed": session.persona_analyzed,
+                         "persona_provider": session.persona_provider})
+```
+- 응답에 페르소나 요약/어휘 인용/대화 원문 **미포함**(DR-6/7). 분석 실패는 session_manager 가 흡수 → 항상 200 + session_id(무회귀).
+
+### 12.5 프론트엔드 인터페이스 계약
+- **신규 `frontend/src/lib/chatFile.ts`** — persora `parseKakaoChatTail` TS 이식.
+  ```ts
+  export const MAX_CHAT_CHARS = 6000;   // ★ 서버 PERSONA_ANALYSIS_MAX_CHARS 와 일치(단일 출처)
+  export function parseKakaoChatTail(rawText: string, maxChars?: number): string
+  ```
+- **`lib/api.ts` `createSession(form: FormData)`** — 시그니처 무변경(FormData 그대로, Content-Type 수동 금지). 응답 타입만 확장:
+  ```ts
+  Promise<{ session_id: string; persona_analyzed?: boolean; persona_provider?: 'gemini'|'ollama'|null }>
+  ```
+- **FormData 계약(최종):** `photo`, `audio`, `chat_history`(제출 시 `parseKakaoChatTail` 1회 정규화), `name`(필수·trim), `my_name`(선택·빈값이면 append 생략), `api_key`(선택).
+- **파일 인코딩:** `readAsText(file, 'utf-8')` 고정(카카오 안드로이드 export). CP949 저장본은 1차 범위 외 — 깨짐 시 "다른 파일로 재첨부" 안내.
+
+### 12.6 프라이버시(DR) 체크리스트 (Phase 7)
+- api_key: in-memory(Session.api_key)만. 분류 메시지·로그·응답 미포함.
+- 대화 원문(chat_history/cleaned): 디스크 미기록. persona_fields/my_persona_fields/raw: in-memory Session 필드만. `/api/history` 는 messages 만 반환(자동 제외).
+- 로그: persona_analyzed(bool)·persona_provider(enum)만.

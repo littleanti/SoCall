@@ -37,16 +37,23 @@ async function jsonOrThrow<T>(resp: Response): Promise<T> {
   return data as T;
 }
 
+/** /api/session 응답. 분석 메타는 선택 필드(페르소나 요약·대화 원문은 미포함, DR-6/7). */
+export interface CreateSessionResult {
+  session_id: string;
+  persona_analyzed?: boolean;
+  persona_provider?: 'gemini' | 'ollama' | null;
+}
+
 /**
- * 세션 생성: photo, audio, chat_history, api_key 를 multipart 로 POST.
+ * 세션 생성: photo, audio, chat_history, name, my_name, api_key 를 multipart 로 POST.
  * 주의: Content-Type 을 수동 지정하지 않는다(브라우저가 multipart boundary 를 설정).
  */
-export async function createSession(form: FormData): Promise<{ session_id: string }> {
+export async function createSession(form: FormData): Promise<CreateSessionResult> {
   const resp = await fetch('/api/session', {
     method: 'POST',
     body: form,
   });
-  return jsonOrThrow<{ session_id: string }>(resp);
+  return jsonOrThrow<CreateSessionResult>(resp);
 }
 
 /** 사용자 메시지 제출 → 백그라운드 파이프라인 시작 (Phase 3 에서 사용). */

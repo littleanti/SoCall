@@ -142,3 +142,31 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - [x] LLM 어댑터: **`langchain-google-genai`** (`ChatGoogleGenerativeAI`). 기존 `ChatPromptTemplate | llm | StrOutputParser` 체인을 재작성 없이 재사용.
 
 > ⚠️ 어댑터로 `langchain-google-genai`를 확정했으므로, Phase 0 의존성 검증(TRD §8)에서 `langchain-core` 버전 상승이 기존 체인·핀 고정 스택을 깨지 않는지 반드시 확인한다.
+
+---
+
+## 4.8 대화 내역 기반 페르소나 분석 (Phase 7 · 신규)
+
+> persora "탭 1 — 페르소나" 방법론을 SoCall 서버사이드 하이브리드 LLM 위에 이식한다. 통화 아바타가 **상대방(고인/그리운 인물)** 의 말투·말 길이로 응답하도록, 세션 생성 시 대화 내역을 분석해 통화용 시스템 프롬프트를 동적으로 구성한다. 분석은 **best-effort** 이며, 어떤 실패도 세션 생성을 막지 않는다(정적 폴백). 상세 단일 참조: `docs/PERSONA.md`.
+
+- [ ] FR-29. 대화 내역 입력 UX 를 개선한다. 사용자는 (a) 정해진 포맷의 대화를 textarea 에 **붙여넣기** 하거나, (b) **`.txt` 대화 파일을 첨부**할 수 있다. 두 경로 모두 단일 `chat_history` 텍스트로 수렴한다. *(SetupPage, lib/chatFile.ts)*
+- [ ] FR-30. 세션 생성 시 **상대방 이름(`name`)** 과 **나의 이름(`my_name`, 선택)** 을 입력받는다. `name` = 아바타가 연기하는 인물(통화 시스템 프롬프트의 주체), `my_name` = 노인 사용자(대화 화자 구분 + 아바타가 사용자를 부르는 호칭). *(SetupPage, /api/session)*
+- [ ] FR-31. 대화 내역에서 상대방(필요 시 사용자도)의 페르소나를 분석한다. 필드 = persora `PERSONA_FIELDS`(summary, communication_style, speech_level, vocabulary_examples, sentence_style, emoji_symbol_usage, texting_habits, emotional_tendencies, what_they_value, how_they_seek_response, relationship_dynamics). 특히 **speech_level(경어 수준·어미)·sentence_style(말 길이)** 를 통화 응답에 반영한다. *(pipeline.analyze_persona)*
+- [ ] FR-32. 분석은 통화 응답과 **동일한 하이브리드 라우팅**(`generate_response`: api_key 有→Gemini→Ollama 폴백, 無→Ollama)을 재사용하되 무상태 1-shot(history 없음, JSON 출력 강제 system 프롬프트)으로 호출한다. *(pipeline.analyze_persona → generate_response)*
+- [ ] FR-33. `my_name` 입력 시 **이중 분석**(`{other_persona, my_persona}`), 미입력 시 **단일 분석**(평면 `{필드들}`)으로 분기한다. 트리거는 프론트의 `my_name` 전송/생략으로 한다(빈 문자열 전송과 미전송을 서버가 동일 취급). *(build_persona_analysis_prompt)*
+- [ ] FR-34. 분석 결과로 통화용 시스템 프롬프트를 구성한다(상대방=other_persona 의 말투 요약 주입 + 2문장 이내·따뜻함·TTS 친화(이모지·괄호 금지)·my_name 호명·AI 비공개 규칙). *(build_call_persona_prompt)*
+- [ ] FR-35. 분석 실패(LLMError) 또는 JSON 파싱 실패(`{"raw":...}`) 또는 최소 유효성 미달 시, **기존 정적 `build_persona(chat_history)`** 로 안전 폴백한다. `/api/session` 은 분석 결과와 무관하게 항상 200 + `session_id` 를 반환한다(무회귀). *(session_manager.create_session)*
+- [ ] FR-36. 약한 폴백 모델(qwen3:4b)이 `<think>…</think>` 블록이나 코드펜스·설명을 섞어 출력해도 견고하게 JSON 을 추출한다(think 선제거 + 문자열-인식 균형 중괄호 파서 + 전체 파싱 + `{"raw"}` 최종 폴백). *(pipeline.extract_json)*
+- [ ] FR-37. `/api/session` 응답에 분석 메타(`persona_analyzed: bool`, `persona_provider: "gemini"|"ollama"|null`)만 선택 노출한다. 페르소나 요약·어휘 인용·대화 원문은 응답에 **포함하지 않는다**(DR 위반 방지).
+
+> 도메인 주의(persora 대비 라벨 반전): persora 의 `name`(분석 대상)이 SoCall 에서는 곧 아바타다. UI 안내 문구로 "상대방 = 아바타가 흉내 낼 인물" 을 명시한다(FR-30).
+
+### Goals 추가
+- (G7-1) 통화 아바타가 대화 내역에서 추출한 상대방의 실제 말투(어미·자주 쓰는 표현·문장 길이)로 응답하여, 정적 페르소나 대비 일관성·자연스러움을 높인다.
+- (G7-2) 대화 내역 입력을 붙여넣기·파일 첨부 두 경로로 단순화하고, 카카오톡 export 머리말을 자동 정리한다.
+- (G7-3) 분석은 부가가치이며 절대 필수 경로가 아니다 — 어떤 분석 실패도 통화 시작을 막지 않는다.
+
+### DR 추가 (프라이버시)
+- DR-6. 대화 원문(`chat_history`/정리본)·분석 페르소나 JSON(`persona_fields`/`my_persona_fields`)·LLM 원문(`raw`)은 **in-memory Session 에만** 둔다. SESSION_DIR 디스크(source.jpg/ref_audio.wav 옆)·로그·`/api/session`·`/api/history` 등 어떤 응답에도 기록·노출하지 않는다(기존 chat_history 미기록 정책 연장).
+- DR-7. 분석 LLM 호출의 에러 분류 메시지·로그에는 api_key·프롬프트·대화·응답을 절대 포함하지 않는다(기존 NFR-3 연장). 관찰 로그는 `persona_analyzed`(bool)·`persona_provider`(enum) 만 허용한다.
+- DR-8. `name`/`my_name` 은 in-memory Session 필드로만 보관하며 통화 프롬프트 구성·화자 표시 외 용도로 디스크 기록하지 않는다.
