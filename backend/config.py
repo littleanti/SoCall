@@ -25,11 +25,47 @@ FASTAPI_PORT = 8000
 
 # === LLM 설정 (하이브리드: Gemini 기본 + Ollama 폴백) ===
 GEMINI_MODEL = "gemini-3.1-flash-lite"   # 기본 제공자 (확정, persora와 동일)
-OLLAMA_MODEL = "qwen3:4b"                # 폴백 제공자 (기존 LLM_MODEL)
+OLLAMA_MODEL = "gemma4"                # 폴백 제공자 (기존 LLM_MODEL)
 LLM_MODEL = OLLAMA_MODEL                  # 하위호환 별칭 (기존 임포트 보존)
 LLM_TEMPERATURE = 0.7
 GEMINI_API_KEY_HELP_URL = "https://aistudio.google.com/app/apikey"
 GEMINI_THINKING_BUDGET = 0                # gemini-* 지연 단축 (라이브러리 지원 확인 후)
+
+
+def _resolve_ollama_base_url():
+    """Ollama 접속용 base_url 을 환경변수에서 안전하게 정규화한다.
+
+    WHY: 서버 리슨용으로 OLLAMA_HOST=0.0.0.0 이 설정돼 있으면, langchain_ollama /
+    ollama 파이썬 클라이언트가 이를 '접속 대상' 주소로 사용한다. 0.0.0.0(또는 ::)은
+    바인드(리슨) 주소로는 유효하지만 접속 대상으로는 유효하지 않아 Windows 에서
+    ConnectError [WinError 10049] "requested address is not valid in its context" 가
+    발생한다. 따라서 와일드카드 호스트를 루프백(127.0.0.1)으로 치환하고, 스킴/포트가
+    없으면 보충해 항상 완전한 접속 URL 을 돌려준다.
+    """
+    raw = os.environ.get("OLLAMA_HOST", "").strip()
+    if not raw:
+        return "http://127.0.0.1:11434"
+
+    # 스킴이 없으면 http:// 를 붙여 urlsplit 이 host/port 를 제대로 파싱하도록 한다.
+    if "://" not in raw:
+        raw = "http://" + raw
+
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(raw)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or 11434
+
+    # 와일드카드 바인드 주소 → 루프백으로 치환 (접속 대상으로 유효하지 않음).
+    if host in ("0.0.0.0", "::", "[::]"):
+        host = "127.0.0.1"
+
+    netloc = f"{host}:{port}"
+    return urlunsplit((parts.scheme or "http", netloc, "", "", ""))
+
+
+# Ollama 접속 base_url (OLLAMA_HOST 환경변수와 무관하게 항상 유효한 접속 대상).
+OLLAMA_BASE_URL = _resolve_ollama_base_url()
 
 # 프론트 빌드 산출물 (REPO_ROOT 기준 — frontend는 backend의 형제)
 # 주의: 디렉터리는 Phase 2에서 생성됨. 여기서는 상수만 정의.

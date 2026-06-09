@@ -36,7 +36,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 
 from config import (
-    GEMINI_MODEL, OLLAMA_MODEL, LLM_TEMPERATURE, GEMINI_THINKING_BUDGET,
+    GEMINI_MODEL, OLLAMA_MODEL, OLLAMA_BASE_URL, LLM_TEMPERATURE, GEMINI_THINKING_BUDGET,
     TTS_MODEL, TTS_LANGUAGE,
     SADTALKER_DIR, SADTALKER_CHECKPOINT_DIR, SADTALKER_RESULT_DIR,
     SADTALKER_PREPROCESS,
@@ -133,7 +133,7 @@ def get_ollama_llm():
     """폴백 LLM(Ollama). 키가 없으므로 무키 싱글톤 캐시가 안전합니다."""
     global _ollama_llm
     if _ollama_llm is None:
-        _ollama_llm = ChatOllama(model=OLLAMA_MODEL, temperature=LLM_TEMPERATURE)
+        _ollama_llm = ChatOllama(model=OLLAMA_MODEL, temperature=LLM_TEMPERATURE, base_url=OLLAMA_BASE_URL)
     return _ollama_llm
 
 
