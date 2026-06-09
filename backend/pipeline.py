@@ -39,6 +39,7 @@ from config import (
     GEMINI_MODEL, OLLAMA_MODEL, LLM_TEMPERATURE, GEMINI_THINKING_BUDGET,
     TTS_MODEL, TTS_LANGUAGE,
     SADTALKER_DIR, SADTALKER_CHECKPOINT_DIR, SADTALKER_RESULT_DIR,
+    SADTALKER_PREPROCESS,
     OUTPUT_DIR, IDLE_DURATION_SEC, NOISE_AMPLITUDE,
 )
 
@@ -237,7 +238,7 @@ def get_sadtalker_models():
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     config_dir = os.path.join(SADTALKER_DIR, "src", "config")
-    sadtalker_paths = init_path(SADTALKER_CHECKPOINT_DIR, config_dir, size=256, old_version=False, preprocess="crop")
+    sadtalker_paths = init_path(SADTALKER_CHECKPOINT_DIR, config_dir, size=256, old_version=False, preprocess=SADTALKER_PREPROCESS)
 
     preprocess_model = CropAndExtract(sadtalker_paths, device)
     audio_to_coeff = Audio2Coeff(sadtalker_paths, device)
@@ -421,6 +422,43 @@ class AvatarError(Exception):
     """토킹헤드 영상 생성 관련 에러"""
 
 
+def _get_ffmpeg_exe() -> str:
+    """재인코딩용 ffmpeg 실행 파일. 번들 imageio-ffmpeg 우선, 없으면 PATH 의 ffmpeg."""
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
+
+
+def _transcode_to_h264(src: str, dst: str) -> bool:
+    """src 영상을 브라우저 호환(H.264 yuv420p + faststart)으로 재인코딩해 dst 에 쓴다.
+
+    WHY: SadTalker full(pasteback) 경로는 OpenCV VideoWriter(MP4V=MPEG-4 Part 2)로
+    영상을 쓰고 mux 단계도 `-vcodec copy` 라, 최종 mp4 코덱이 mp4v 가 된다. Windows Media
+    Player 는 시스템 코덱으로 재생하지만 Chromium(브라우저)·VSCode 프리뷰는 H.264/VP9/AV1
+    만 디코딩하므로 검은 화면이 된다. crop 경로(imageio→libx264)는 H.264 라 영향 없음.
+    여기서 최종 산출물을 H.264 yuv420p 로 정규화해 모든 재생기에서 보이게 한다.
+
+    성공 시 True, 실패 시 False(호출부가 원본 move 로 폴백).
+    """
+    import subprocess
+    ff = _get_ffmpeg_exe()
+    cmd = [
+        ff, "-y", "-hide_banner", "-loglevel", "error",
+        "-i", src,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "high", "-preset", "veryfast",
+        "-movflags", "+faststart",
+        "-c:a", "aac",
+        dst,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=120)
+        return proc.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0
+    except Exception:
+        return False
+
+
 def animate_avatar(source_image: str, driven_audio: str, output_path: str | None = None) -> str:
     """
     SadTalker 모델을 직접 호출하여 토킹헤드 영상을 생성합니다.
@@ -473,7 +511,7 @@ def animate_avatar(source_image: str, driven_audio: str, output_path: str | None
             first_frame_dir = os.path.join(save_dir, "first_frame_dir")
             os.makedirs(first_frame_dir, exist_ok=True)
             first_coeff_path, crop_pic_path, crop_info = preprocess_model.generate(
-                pic_path, first_frame_dir, "crop", source_image_flag=True, pic_size=256
+                pic_path, first_frame_dir, SADTALKER_PREPROCESS, source_image_flag=True, pic_size=256
             )
             if first_coeff_path is None:
                 raise AvatarError("소스 이미지에서 얼굴을 검출할 수 없습니다.")
@@ -501,16 +539,24 @@ def animate_avatar(source_image: str, driven_audio: str, output_path: str | None
         # coefficients → video
         data = get_facerender_data(
             coeff_path, crop_pic_path, first_coeff_path, audio_path,
-            batch_size=1, expression_scale=1.0, still_mode=True, preprocess="crop", size=256,
+            batch_size=1, expression_scale=1.0, still_mode=True, preprocess=SADTALKER_PREPROCESS, size=256,
         )
         result = animate_from_coeff.generate(
             data, save_dir, pic_path, crop_info,
-            enhancer=None, background_enhancer=None, preprocess="crop", img_size=256,
+            enhancer=None, background_enhancer=None, preprocess=SADTALKER_PREPROCESS, img_size=256,
         )
 
         final_path = output_path or (save_dir + ".mp4")
         os.makedirs(os.path.dirname(os.path.abspath(final_path)), exist_ok=True)
-        shutil.move(result, final_path)
+        # 브라우저 호환을 위해 H.264 로 재인코딩 (full 경로 산출물은 mp4v 라 브라우저/VSCode 에서
+        # 검은 화면). 실패 시 원본을 그대로 이동(최소한 네이티브 플레이어에서는 재생 가능).
+        if _transcode_to_h264(result, final_path):
+            try:
+                os.remove(result)
+            except OSError:
+                pass
+        else:
+            shutil.move(result, final_path)
 
         # 임시 파일 정리
         shutil.rmtree(save_dir, ignore_errors=True)

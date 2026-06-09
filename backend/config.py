@@ -13,6 +13,12 @@ SADTALKER_DIR = os.path.join(REPO_ROOT, "SadTalker")
 SADTALKER_CHECKPOINT_DIR = os.path.join(SADTALKER_DIR, "checkpoints")
 SADTALKER_RESULT_DIR = os.path.join(OUTPUT_DIR, "results")
 
+# SadTalker 전처리 모드: crop / extcrop / resize / full / extfull
+# "full" = 원본 이미지 전체 프레임 유지 + 얼굴만 애니메이션 후 pasteback (머리·어깨 구도 보존,
+#          얼굴 과확대 방지). "crop" 은 얼굴만 정사각으로 타이트하게 잘라 확대돼 보인다.
+# "full" 은 init_path 에서 mapping_00109 체크포인트를 사용한다(checkpoints/ 에 존재해야 함).
+SADTALKER_PREPROCESS = "full"
+
 # === FastAPI 설정 ===
 FASTAPI_HOST = "0.0.0.0"
 FASTAPI_PORT = 8000
