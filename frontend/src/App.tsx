@@ -9,9 +9,7 @@ export default function App() {
     <div className="min-h-dvh flex flex-col bg-slate-50 text-slate-900">
       <header className="px-5 py-3 flex items-center justify-between gap-4 bg-white/80 backdrop-blur-md sticky top-0 z-30 border-b border-slate-200">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="h-8 w-8 rounded-lg bg-socall-gradient text-white font-bold flex items-center justify-center flex-shrink-0">
-            S
-          </span>
+          <img src="/logo.svg" alt="" className="h-8 w-8 flex-shrink-0" />
           <span className="font-semibold tracking-tight text-slate-900 truncate">SoCall</span>
         </div>
         {/* LLM 모드/상태 슬롯 (Phase 3 에서 세션의 Gemini/로컬 모드 인디케이터로 채움) */}
