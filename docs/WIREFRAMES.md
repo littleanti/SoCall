@@ -38,10 +38,12 @@
 │  AI 말벗 도우미 서비스                        │
 │                                              │
 │  ┌─ 인물 사진 ────────────────────────────┐  │
-│  │   [ 사진 선택 / 드래그 ]   [미리보기]   │  │  ← 파일 드롭존(persora AnalyzePage 패턴)
+│  │   [ 사진 선택 / 드래그 ]   [썸네일 미리보기]│  │  ← 파일 드롭존(persora AnalyzePage 패턴)
+│  │                              📎 photo.jpg │  │  ← 선택 시 파일명 표시
 │  └────────────────────────────────────────┘  │
 │  ┌─ 목소리 샘플 (wav/mp3) ─────────────────┐  │
-│  │   [ 오디오 파일 선택 ]                   │  │
+│  │   [ 오디오 파일 선택 ]        📎 voice.wav │  │  ← 선택 시 파일명 표시
+│  │   ▶ ───────●────────  0:03                │  │  ← <audio controls> 재생 미리듣기
 │  └────────────────────────────────────────┘  │
 │  ┌─ 대화 내역 ────────────────────────────┐  │
 │  │  [ 카카오톡 대화 내보내기 등...      ]   │  │  ← textarea
@@ -64,7 +66,8 @@
 
 상호작용:
 - 키 입력은 마운트 시 `keyStore.getApiKey()`로 prefill(재방문 재사용), 변경 시 localStorage 저장.
-- 사진 선택 → FileReader 미리보기(upload.html:54-63 이식).
+- 사진 선택 → `FileReader` dataURL 썸네일 미리보기 + 파일명 표시(upload.html:54-63 이식).
+- 목소리 샘플 선택 → **파일명 표시 + `<audio controls>` 재생 미리듣기**. objectURL(`URL.createObjectURL`)로 재생하고 파일 변경·언마운트 시 `URL.revokeObjectURL`로 해제(누수 방지). 사진 미리보기와 동등한 "선택됨" 피드백을 양쪽 카드에 일관 제공.
 - 제출 → 버튼 로딩 상태, `FormData`(photo/audio/chat_history/api_key) → `POST /api/session`(Content-Type 수동 금지).
 - 성공 → `navigate('/call/' + session_id)`.
 - HTTPS 미구성 환경: 키 입력 비활성화 + 경고(NFR-5).

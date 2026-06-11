@@ -2,7 +2,7 @@
 // photo + audio + 대화 상대(name/my_name) + chat_history(붙여넣기/.txt 첨부) + KeyInput
 // → FormData multipart POST /api/session → /call/:id.
 
-import { useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, useEffect, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import KeyInput from '@/components/KeyInput';
 import { createSession } from '@/lib/api';
@@ -17,6 +17,8 @@ export default function SetupPage() {
   const [photo, setPhoto] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string>('');
   const [audio, setAudio] = useState<File | null>(null);
+  const [audioPreview, setAudioPreview] = useState<string>('');   // objectURL — revoke on replace/unmount
+  const audioPreviewRef = useRef<string>('');  // ref mirrors audioPreview for stale-closure-safe cleanup
   const [name, setName] = useState('');        // 상대방(아바타) 이름 — 필수
   const [myName, setMyName] = useState('');     // 나의 이름 — 선택
   const [chatHistory, setChatHistory] = useState('');
@@ -24,6 +26,7 @@ export default function SetupPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const chatFileInputRef = useRef<HTMLInputElement>(null);
+  const audioInputRef = useRef<HTMLInputElement>(null);
 
   // 사진 선택 → FileReader 미리보기 (upload.html 이식).
   const onPhotoChange = (file: File | null) => {
@@ -36,6 +39,27 @@ export default function SetupPage() {
     reader.onload = (ev) => setPhotoPreview((ev.target?.result as string) ?? '');
     reader.readAsDataURL(file);
   };
+
+  // 오디오 선택 → objectURL 생성 미리보기. 이전 URL은 revoke 후 교체 (메모리 누수 방지).
+  // Side effects (revoke/create) are kept outside the setState updater so React Strict Mode
+  // double-invocation does not leak an objectURL.
+  const onAudioChange = (file: File | null) => {
+    setAudio(file);
+    if (audioPreviewRef.current) URL.revokeObjectURL(audioPreviewRef.current);
+    const newUrl = file ? URL.createObjectURL(file) : '';
+    audioPreviewRef.current = newUrl;
+    setAudioPreview(newUrl);
+    // 같은 파일 재첨부 허용 (onChange 재발화)
+    if (audioInputRef.current) audioInputRef.current.value = '';
+  };
+
+  // 언마운트 시 audioPreview objectURL 해제 (photo는 dataURL이므로 불필요).
+  // Reads audioPreviewRef (not state) so the cleanup is never stale.
+  useEffect(() => {
+    return () => {
+      if (audioPreviewRef.current) URL.revokeObjectURL(audioPreviewRef.current);
+    };
+  }, []);
 
   // .txt 대화 파일 첨부 → utf-8 텍스트 읽기 → 머리말 정리/말미 컷 → textarea 채움(이후 편집 가능).
   const onChatFileChange = (file: File | null) => {
@@ -123,7 +147,11 @@ export default function SetupPage() {
               <span>사진 선택 (JPEG / PNG)</span>
             )}
           </label>
-          {photo && <p className="text-xs text-slate-500 truncate">{photo.name}</p>}
+          {photo && (
+            <p className="text-xs text-slate-500 truncate">
+              <span aria-hidden>📎</span> {photo.name}
+            </p>
+          )}
         </div>
 
         {/* 목소리 샘플 */}
@@ -131,13 +159,22 @@ export default function SetupPage() {
           <span className="block text-xs font-semibold uppercase tracking-wide text-slate-400">목소리 샘플 (wav/mp3)</span>
           <label className="flex items-center justify-center gap-2 min-h-12 rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 text-slate-400 text-sm font-medium cursor-pointer hover:border-indigo-300 hover:text-indigo-500 transition-colors px-3">
             <input
+              ref={audioInputRef}
               type="file"
               accept="audio/wav,audio/mp3,audio/mpeg"
               hidden
-              onChange={(e) => setAudio(e.target.files?.[0] ?? null)}
+              onChange={(e) => onAudioChange(e.target.files?.[0] ?? null)}
             />
-            <span className="truncate">{audio ? audio.name : '오디오 파일 선택'}</span>
+            <span className="truncate">오디오 파일 선택</span>
           </label>
+          {audio && audioPreview && (
+            <>
+              <p className="text-xs text-slate-500 truncate">
+                <span aria-hidden>📎</span> {audio.name}
+              </p>
+              <audio controls src={audioPreview} className="w-full" />
+            </>
+          )}
         </div>
 
         {/* 대화 상대 (이름 2단) */}
