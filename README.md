@@ -22,9 +22,10 @@ SoCall/
 │   ├── package.json
 │   ├── vite.config.ts      # base:'/', dev proxy(/api·/media·/ws → :8000)
 │   ├── src/
-│   │   ├── routes/         # SetupPage(업로드), CallPage(통화 상태머신)
-│   │   ├── lib/            # api.ts, ws.ts, keyStore.ts, config.ts
-│   │   └── components/     # Toast, KeyInput
+│   │   ├── routes/         # SetupPage(업로드), CallPage(통화 상태머신 + 음성 모드)
+│   │   ├── lib/            # api.ts, ws.ts, speech.ts(음성 인식), chatFile.ts, keyStore.ts, config.ts
+│   │   ├── components/     # Toast, KeyInput
+│   │   └── types/          # speech.d.ts (Web Speech API ambient 타입)
 │   └── dist/               # 빌드 산출물 — FastAPI가 서빙 (gitignored, 항상 빌드)
 ├── assets/             # 샘플 데이터
 │   ├── sample_photo.png
@@ -55,6 +56,7 @@ SoCall/
 | 프론트엔드 | React 18 + TypeScript + Vite + Tailwind (모바일 SPA) |
 | 실시간 통신 | WebSocket (폴링 fallback) |
 | LLM | **Gemini 기본 + Ollama(`qwen3:4b`) 폴백** (서버사이드 하이브리드, 사용자 키는 시작 시 입력) via LangChain (`langchain-google-genai` + `langchain-ollama`) |
+| STT (음성 입력) | 브라우저 Web Speech API (`webkitSpeechRecognition`, ko-KR) — 통화 중 음성/텍스트 토글, 백엔드 무변경·미지원 시 텍스트 폴백 |
 | TTS | Coqui TTS (`xtts_v2` multilingual, 음성 클로닝) |
 | 토킹헤드 | SadTalker (사진 + 음성 → 입 움직이는 영상) |
 | GPU | CUDA 12.8+ (PyTorch 2.11+) |

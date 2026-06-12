@@ -323,9 +323,9 @@ python backend/server.py   # FastAPI + frontend/dist/ 서빙 (prod)
 - 통합: 모바일 자동재생·오디오 unlock, 딥링크, WS 중복 연결 없음, dist↔서버 동작.
 - 회귀: 자동 테스트 스위트 부재(AGENTS.md) → end-to-end 수동 검증.
 
-## 11. (future · Phase 6) 음성 인식 화상 대화 모드
+## 11. 음성 인식 화상 대화 모드 (Phase 6 — 구현 완료, 방식 A)
 
-> 텍스트 입력을 음성으로 대체하여 실제 통화처럼 핸즈프리 대화. **이번 리팩토링 범위 외**의 향후 설계 스케치다. 기존 파이프라인(LLM→TTS→SadTalker)은 재사용하고, **입력단(STT)과 통화 루프**만 추가한다.
+> 텍스트 입력을 음성으로 대체하여 실제 통화처럼 핸즈프리 대화. **구현 완료 — 커밋 `28c4b91`(2026-06-10), 결정 A(브라우저 Web Speech API).** 기존 파이프라인(LLM→TTS→SadTalker)을 재사용하고 **입력단(STT)과 통화 루프**만 추가했다. STT 가 브라우저에서 일어나므로 **백엔드는 무변경** — 인식 텍스트는 기존 `POST /api/message` 로 전송된다. 핀 고정 스택(`numpy<2.0.0`/`transformers==4.36.2`)·단일 GPU(`max_workers=1`)는 그대로 보존된다.
 
 ### 11.1 대화 루프
 ```
@@ -336,30 +336,59 @@ python backend/server.py   # FastAPI + frontend/dist/ 서빙 (prod)
    → 재생 종료 시 자동 [듣기]로 복귀  (연속 통화)
 ```
 
-### 11.2 STT 방식 선택지 (Phase 6 착수 시 결정)
+### 11.2 STT 방식 — **결정 A 확정 (2026-06-10)**
 | 방식 | 장점 | 단점 |
 |------|------|------|
-| **A. 브라우저 Web Speech API** (`SpeechRecognition`) | 서버 부하 0, 추가 의존성 없음, 저지연 | iOS Safari 지원 불안정, 인식 결과가 Google 등 브라우저 엔진 경유(프라이버시), 한국어 정확도 편차 |
-| **B. 서버사이드 Whisper** (faster-whisper 등) | 플랫폼 독립·일관, 한국어 양호, 오프라인 가능 | 추가 GPU 모델(메모리·`max_workers=1` 직렬화 경합), 오디오 업로드 지연 |
-| C. 클라우드 STT (Google/OpenAI) | 정확·간단 | 추가 키·비용·외부 전송, 복지 도메인 프라이버시 부담 |
+| **A. 브라우저 Web Speech API** (`SpeechRecognition`) ✅ **채택** | 서버 부하 0, 추가 의존성 없음, 저지연, 백엔드 무변경 | iOS Safari 지원 불안정(→ 텍스트 모드 폴백), 인식 결과가 Google 등 브라우저 엔진 경유(프라이버시 고지), 한국어 정확도 편차 |
+| B. 서버사이드 Whisper (faster-whisper 등) — 미래 옵션 | 플랫폼 독립·일관, 한국어 양호, 오프라인 가능 | 추가 GPU 모델(메모리·`max_workers=1` 직렬화 경합), 오디오 업로드 지연 |
+| C. 클라우드 STT (Google/OpenAI) — 비채택 | 정확·간단 | 추가 키·비용·외부 전송, 복지 도메인 프라이버시 부담 |
 
-- 기본 검토안: 프라이버시·오프라인 일관성을 위해 **B(서버 Whisper)** 를 우선 검토하되, GPU 경합이 문제면 STT 전용 경량 모델 또는 별도 워커로 분리. 저사양·간이 데모는 A.
+- **채택 근거(A)**: 핀 고정 스택·단일 GPU 직렬화(`max_workers=1`, TTS+SadTalker 경합) 보존, 신규 Python 의존성 0, 백엔드 무변경. 미지원 브라우저는 `isSpeechSupported()` 감지로 텍스트 모드 폴백. 서버 Whisper(B)는 GPU 경합·의존성 위험으로 비채택하되 미래 옵션으로 본 표에 보존한다.
 
-### 11.3 신규 인터페이스 (스케치)
+### 11.3 구현 인터페이스 (방식 A — 프론트엔드 전용, 백엔드 무변경)
+
+**`frontend/src/lib/speech.ts`** — Web Speech API 캡슐화 (`lib/ws.ts` 의 connect 패턴 미러링):
+```ts
+export function isSpeechSupported(): boolean;   // SpeechRecognition || webkitSpeechRecognition 존재 여부
+
+export interface SpeechHandle {
+  start(): void;        // idempotent — 이미 실행 중이면 무시
+  stop(): void;         // 정상 종료(모은 결과는 onresult 로 flush). idempotent
+  abort(): void;        // 즉시 중단(결과 버림). idempotent
+  isListening(): boolean;
+}
+
+export function createRecognizer(opts: {
+  lang?: string;              // 기본 'ko-KR'
+  interimResults?: boolean;   // 기본 true (라이브 자막)
+  onResult(text: string, isFinal: boolean): void;
+  onError(err: string): void; // onerror.error 코드 그대로 ('not-allowed'|'no-speech'|'audio-capture'|'network'…)
+  onEnd(): void;              // 침묵 자동 종료 포함, 세션 종료 시 1회
+}): SpeechHandle;
 ```
-# 방식 A(브라우저 STT): 신규 백엔드 엔드포인트 불필요 — 인식 텍스트를 기존 /api/message로 전송.
-# 방식 B(서버 STT):
+- `continuous=false` 가 핵심 — 사용자가 말을 멈추면 인식이 자동 종료되어 **턴 테이킹 VAD** 처럼 동작(별도 `MediaRecorder`/`webrtcvad` 불필요).
+- ambient 타입은 `frontend/src/types/speech.d.ts` (Web Speech API 최소 선언).
+
+**`CallPage` 통합 (상태머신 확장 `IDLE→LISTENING→WAITING→PLAYING→LISTENING` 연속 루프):**
+- 음성/텍스트 모드 토글. 미지원 브라우저(`isSpeechSupported()=false`)는 토글 숨김·텍스트 고정.
+- 음성 모드 진입(사용자 제스처) 안에서 AudioContext 동기 unlock — 텍스트 모드의 onSubmit unlock 과 동일 패턴.
+- 최종 인식 결과(isFinal)는 `abort()` 후 기존 `submitText` 경로로 제출 — buffer flush 로 인한 2차 isFinal 중복 POST 창을 닫는다.
+- half-duplex: 작업 진행 중(`currentJobIdRef`)·응답 재생 중에는 청취 금지, 응답 영상 `ended` 시 자동 재청취(FR-28).
+- 재청취 간 `RELISTEN_MS=400ms` 지연(타이트 루프 방지). 연속 무발화 `MAX_SILENT_CYCLES=8` 도달 시 텍스트 모드 폴백(마이크 무한 점유 방지, 토스트 안내).
+- `not-allowed`/`service-not-allowed`(권한 거부) → 토스트 안내 후 텍스트 모드 전환. `no-speech`/`aborted` 는 onEnd 의 재청취 로직에 위임.
+- recognizer 는 마운트 시 1회 생성, 콜백은 ref 미러로 최신본 위임(StrictMode-safe), cleanup 에서 `abort()` + 타이머 정리.
+
+**방식 B(서버 STT) 미래 스케치 (비채택, 보존):**
+```
 POST /api/transcribe   (audio chunk/blob) → { text }   # 또는 WS 스트리밍
   - SessionManager에 STT 단계 추가(GPU 직렬화 정책 재검토: STT는 LLM 큐와 분리 고려)
 ```
-- 프론트: `CallPage`에 음성/텍스트 모드 토글, `MediaRecorder`/`getUserMedia`로 오디오 캡처, VAD(무음 임계 또는 `webrtcvad`/브라우저 분석), 마이크 권한 처리.
-- 상태머신 확장: `IDLE → LISTENING → (STT) → WAITING → PLAYING → LISTENING`(연속 루프). barge-in: 응답 재생 중 마이크 입력 차단 또는 중단 후 재청취(정책 FR-28).
 
-### 11.4 리스크 / 고려
-- iOS Safari `getUserMedia`/autoplay 제약, 마이크 권한 UX(고령 사용자 안내).
-- 에코/하울링: 스피커 출력이 마이크로 재유입 → 응답 재생 중 청취 중단(half-duplex) 기본.
-- GPU 경합: Whisper + TTS + SadTalker가 단일 GPU·`max_workers=1`을 공유 → 지연 누적. STT 분리 워커/큐 검토.
-- 프라이버시: 음성 원본·전사 텍스트의 저장/전송 범위를 DR 원칙(in-memory·로그 금지)에 맞춰 정의.
+### 11.4 리스크 / 고려 (구현 후 상태)
+- iOS Safari `webkitSpeechRecognition` 편차 → `isSpeechSupported()` 폴백 구현, 실기기 live 검증은 RUNBOOK §6.
+- 에코/하울링: 스피커 출력이 마이크로 재유입 → **half-duplex 구현됨**(작업 진행·응답 재생 중 마이크 OFF).
+- GPU 경합: 방식 A 는 STT 가 브라우저에서 일어나 **해당 없음** (방식 B 전환 시 재검토).
+- 프라이버시: 인식 오디오가 브라우저 엔진(예: Chrome→Google) 경유 가능 → UI 고지. 음성 원본은 서버로 전송·저장되지 않으며 `/api/message` 페이로드는 텍스트뿐(DR 원칙 유지, RUNBOOK §6 17번 항목으로 검증).
 
 ## 12. Phase 7 — 페르소나 분석 인터페이스 계약 (대화 내역 → 통화 프롬프트)
 

@@ -26,7 +26,7 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - G4. 기존 REST/WebSocket API와 GPU 파이프라인(LLM→TTS→SadTalker)·세션 모델·미디어 서빙을 **기능 변경 없이 유지**한다.
 - G5. 잘못된/만료된 키, 망 단절, 할당량 초과 등을 사용자 친화적 메시지로 변환한다(persora `gemini.ts`의 에러 분류 이식).
 - G6. 프로덕션에서 빌드된 React `dist/`를 FastAPI가 동일 출처(same-origin)로 서빙하여 CORS를 회피한다.
-- G7. (future · Phase 6) 음성 인식 기반 화상 대화 모드 — 사용자가 말로 대화하면 STT→LLM→TTS→SadTalker로 핸즈프리 통화 경험을 제공한다. (이번 범위 외, 계획만 수립)
+- G7. 음성 인식 기반 화상 대화 모드(Phase 6) — 사용자가 말로 대화하면 브라우저 STT→LLM→TTS→SadTalker로 핸즈프리 통화 경험을 제공한다. **(구현 완료 — 커밋 `28c4b91`, 2026-06-10. §4.7 참조)**
 
 ### Non-Goals
 - N1. 사용자 계정/로그인/클라우드 동기화. (세션은 기존처럼 익명·휘발성 유지)
@@ -87,11 +87,13 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 >
 > **STT 방식 확정(2026-06-10): A. 브라우저 Web Speech API(`webkitSpeechRecognition`).** 핀 고정 스택·단일 GPU(`max_workers=1`) 보존을 위해 신규 Python 의존성·서버 STT 엔드포인트를 도입하지 않고, 인식은 브라우저에서 수행해 텍스트만 기존 `/api/message` 로 보낸다. 서버 Whisper(TRD §11 B)는 GPU 경합·의존성 위험으로 비채택(미래 옵션 보존). 인식 텍스트가 브라우저 엔진(예: Chrome→Google) 경유될 수 있음을 안내한다.
 
-- [ ] FR-24. (future) 통화 화면에서 **음성 입력 모드**를 제공한다. 사용자가 말하면 STT로 텍스트화하여 기존 파이프라인(LLM→TTS→SadTalker)에 투입한다. 텍스트 입력 모드와 토글 가능.
-- [ ] FR-25. (future) **발화 종료 감지(VAD/turn-taking)**: 사용자가 말을 멈추면 자동으로 인식을 종료하고 응답 생성을 시작한다(수동 전송 버튼 없이).
-- [ ] FR-26. (future) **연속 대화 루프**: 응답 영상 재생이 끝나면 자동으로 다시 듣기 상태로 전환하여, 실제 통화처럼 번갈아 대화한다.
-- [ ] FR-27. (future) 듣는 중/인식된 텍스트/응답 준비 중 상태를 시각적으로 표시한다(마이크 인디케이터, 라이브 자막 선택).
-- [ ] FR-28. (future) 응답 영상 재생 중 사용자 발화(barge-in) 처리 정책을 정의한다(차단 또는 중단 후 재청취).
+- [x] FR-24. 통화 화면에서 **음성 입력 모드**를 제공한다. 사용자가 말하면 STT로 텍스트화하여 기존 파이프라인(LLM→TTS→SadTalker)에 투입한다. 텍스트 입력 모드와 토글 가능. 미지원 브라우저에서는 토글을 숨기고 텍스트 입력으로 폴백한다. *(CallPage enableVoiceMode/enableTextMode, speech.ts isSpeechSupported)*
+- [x] FR-25. **발화 종료 감지(VAD/turn-taking)**: 사용자가 말을 멈추면 자동으로 인식을 종료하고 응답 생성을 시작한다(수동 전송 버튼 없이). *(speech.ts `continuous=false` — 침묵 시 인식 자동 종료, 최종 결과를 기존 텍스트 경로(submitText)로 자동 제출)*
+- [x] FR-26. **연속 대화 루프**: 응답 영상 재생이 끝나면 자동으로 다시 듣기 상태로 전환하여, 실제 통화처럼 번갈아 대화한다. 연속 무발화가 상한(8회)에 도달하면 텍스트 모드로 폴백하여 마이크가 무한정 켜져 있지 않게 한다. *(CallPage handleResponseEnded→startListening, MAX_SILENT_CYCLES)*
+- [x] FR-27. 듣는 중/인식된 텍스트/응답 준비 중 상태를 시각적으로 표시한다(마이크 펄스 인디케이터 + interim 라이브 자막 + "듣고 있어요" 상태 문구). *(CallPage listening/interimText)*
+- [x] FR-28. 응답 영상 재생 중 사용자 발화(barge-in) 처리 정책 = **half-duplex 차단**. 작업 진행·응답 재생 중에는 마이크를 끄고(에코·피드백 방지), 재생 종료 후 자동 재청취한다. 마이크 권한 거부 시 텍스트 모드로 안내 후 전환한다. *(CallPage startListening 가드, onSpeechError not-allowed 폴백)*
+
+> Phase 6 구현 완료 — 커밋 `28c4b91`(2026-06-10). 백엔드 무변경(인식 텍스트는 기존 `/api/message` 로 전송), 정적 게이트(tsc + vite build) 통과, 적대적 리뷰 approve. live 검증 체크리스트는 RUNBOOK §6.
 
 ## 5. 데이터 & 프라이버시 요구사항
 
@@ -133,7 +135,7 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - **R7. (medium) dev/prod base·라우트 충돌.** SPA catch-all이 /api·/media·/ws를 가로채거나 딥링크 깨짐. → API/WS 라우트를 SPA 폴백보다 먼저 등록, StaticFiles html=True, 딥링크 테스트.
 - **R8. (medium) Gemini 모델명·thinking 파라미터 미검증.** `thinking_budget=0`은 JS SDK 개념이며 Python 어댑터 지원 여부 미확정. → 라이브러리 문서로 모델명·파라미터 확인 후 확정(잘못되면 런타임 400).
 - **R9. (low) 키 유실 UX.** 단일 워커 in-memory라 프로세스 재시작 시 키 유실. → 재입력 흐름 설계(세션 만료 안내 + 재진입).
-- **R10. (future · medium) STT 정확도·플랫폼 편차·프라이버시.** 음성 대화 모드(Phase 6)에서 브라우저 Web Speech API는 iOS Safari 지원이 불안정하고, 서버사이드 Whisper는 추가 GPU 부하·직렬화 경합을 유발한다. 음성 데이터의 외부 전송 여부도 STT 방식에 따라 달라진다. → Phase 6 설계 시 STT 방식(브라우저 vs 서버 Whisper)을 플랫폼·프라이버시·부하 기준으로 결정(TRD §11).
+- **R10. (medium) STT 플랫폼 편차·프라이버시 (Phase 6 — 방식 A 확정 후 잔여 리스크).** STT 방식은 브라우저 Web Speech API(방식 A)로 확정·구현되었다(TRD §11). 잔여 리스크: ① iOS Safari 등 미지원/편차 브라우저 → `isSpeechSupported()` 감지 시 텍스트 모드 폴백으로 완화, ② 인식 오디오가 브라우저 엔진(예: Chrome→Google)을 경유하는 프라이버시 → UI 안내로 고지, ③ 한국어 인식 정확도 편차 → live 검증(RUNBOOK §6)으로 확인.
 
 ## 9. 결정 사항 (확정 완료)
 - [x] LLM 전략: **Gemini + Ollama 폴백 병존**
