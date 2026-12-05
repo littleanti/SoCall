@@ -225,12 +225,17 @@ def generate_near_silent_wav(
     return output_path
 
 
-def generate_idle_videos(source_image: str, output_dir: str, count: int = 3) -> list[str]:
-    """seed 가 다른 무음 WAV 로 미세하게 다른 idle 영상 count 개를 만든다."""
+def generate_idle_videos(source_image: str, output_dir: str, count: int = 3, on_video=None) -> list[str]:
+    """seed 가 다른 무음 WAV 로 미세하게 다른 idle 영상 count 개를 만든다.
+
+    on_video(done_count) 는 영상 하나가 끝날 때마다 불린다(준비 화면 진행률, LOG D24).
+    """
     idle_videos = []
     for i in range(count):
         wav_path = os.path.join(output_dir, f"idle_{i}.wav")
         generate_near_silent_wav(wav_path, seed=i * 42)
         video_path = animate_avatar(source_image, wav_path, output_path=os.path.join(output_dir, f"idle_{i}.mp4"))
         idle_videos.append(video_path)
+        if on_video is not None:
+            on_video(len(idle_videos))
     return idle_videos

@@ -2,13 +2,15 @@
 //
 // - 비디오 3개(idle-a/idle-b/response)는 명령형 ref 로 다룬다(렌더 비유발). idle 은 blob objectURL 을
 //   무작위로 돌려 가며 standby 버퍼에 미리 로드해 두고 ended 에서 스왑한다.
+// - 전환은 opacity 크로스페이드(300ms) — display 토글로 뚝 끊기던 화면을 부드럽게(LOG D24).
 // - 영상은 항상 muted+playsInline(모바일 자동재생 보장) — 소리는 호출부가 Web Audio 로 낸다.
+// - 응답 영상이 재생 불가(오류)면 onResponseError — 예전엔 ended 가 오지 않아 통화가 멈췄다.
 // - 부모는 forwardRef 핸들(loadIdle / playResponse / endResponse)로만 조작한다.
 
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef } from 'react';
 
 export interface VideoStageHandle {
-  /** idle 영상들을 blob 으로 받아 재생을 시작한다. signal 이 abort 되면 조용히 멈춘다. 실패 시 throw. */
+  /** idle 영상들을 blob 으로 받아 재생을 시작한다(이전 idle 은 버림). signal 이 abort 되면 조용히 멈춘다. 실패 시 throw. */
   loadIdle: (urls: string[], signal: AbortSignal) => Promise<void>;
   /** idle 을 숨기고 응답 영상을 띄운다. 재생 가능해지면 영상을 틀고 onReady(소리 시작)를 부른다. */
   playResponse: (videoUrl: string, onReady: () => void) => void;
@@ -20,11 +22,19 @@ interface Props {
   /** 응답 준비 중 오버레이(3-dot) */
   loading: boolean;
   onResponseEnded: () => void;
+  onResponseError: () => void;
 }
 
-const VIDEO_CLASS = 'absolute inset-0 w-full h-full object-cover';
+const VIDEO_CLASS = 'absolute inset-0 w-full h-full object-cover transition-opacity duration-300';
 
-const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage({ loading, onResponseEnded }, ref) {
+function show(v: HTMLVideoElement | null, on: boolean) {
+  if (v) v.style.opacity = on ? '1' : '0';
+}
+
+const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage(
+  { loading, onResponseEnded, onResponseError },
+  ref,
+) {
   const idleARef = useRef<HTMLVideoElement>(null);
   const idleBRef = useRef<HTMLVideoElement>(null);
   const responseRef = useRef<HTMLVideoElement>(null);
@@ -34,9 +44,23 @@ const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage({ loa
   const standbyIndexRef = useRef(0); // standby 가 예약한 다음 인덱스
   const activeRef = useRef<HTMLVideoElement | null>(null);
   const standbyRef = useRef<HTMLVideoElement | null>(null);
+  const responseActiveRef = useRef(false);
+  // 아직 canplay 를 기다리는 응답 시작 콜백 — 턴이 끝나거나 실패하면 떼어 낸다(LOG D24 리뷰).
+  const pendingStartRef = useRef<(() => void) | null>(null);
+  const clearPendingStart = useCallback(() => {
+    if (pendingStartRef.current) responseRef.current?.removeEventListener('canplay', pendingStartRef.current);
+    pendingStartRef.current = null;
+  }, []);
 
-  const onEndedRef = useRef(onResponseEnded);
-  onEndedRef.current = onResponseEnded;
+  const cbRef = useRef({ onResponseEnded, onResponseError });
+  cbRef.current = { onResponseEnded, onResponseError };
+
+  const revokeIdle = useCallback(() => {
+    for (const url of blobsRef.current) URL.revokeObjectURL(url);
+    blobsRef.current = [];
+    idleIndexRef.current = 0;
+    standbyIndexRef.current = 0;
+  }, []);
 
   const pickNextIndex = useCallback(() => {
     const blobs = blobsRef.current;
@@ -63,7 +87,7 @@ const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage({ loa
     const blobs = blobsRef.current;
     if (!active || blobs.length === 0) return;
     active.src = blobs[idleIndexRef.current];
-    active.style.display = 'block';
+    show(active, true);
     void active.play().catch(() => {});
     preloadStandby();
   }, [preloadStandby]);
@@ -73,9 +97,9 @@ const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage({ loa
     const standby = standbyRef.current;
     if (!active || !standby) return;
     idleIndexRef.current = standbyIndexRef.current;
-    standby.style.display = 'block';
     void standby.play().catch(() => {});
-    active.style.display = 'none';
+    show(standby, true);
+    show(active, false);
     activeRef.current = standby;
     standbyRef.current = active;
     preloadStandby();
@@ -87,77 +111,103 @@ const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage({ loa
 
     // idle ended → 응답 미재생 중일 때만 스왑
     const onIdleEnded = () => {
-      const resp = responseRef.current;
-      if (!resp || resp.style.display === 'none') swapToStandby();
+      if (!responseActiveRef.current) swapToStandby();
     };
-    const onRespEnded = () => onEndedRef.current();
+    const onRespEnded = () => {
+      if (responseActiveRef.current) cbRef.current.onResponseEnded();
+    };
+    const onRespError = () => {
+      clearPendingStart();
+      if (responseActiveRef.current) cbRef.current.onResponseError();
+    };
     const idleA = idleARef.current;
     const idleB = idleBRef.current;
     const resp = responseRef.current;
     idleA?.addEventListener('ended', onIdleEnded);
     idleB?.addEventListener('ended', onIdleEnded);
     resp?.addEventListener('ended', onRespEnded);
+    resp?.addEventListener('error', onRespError);
 
     return () => {
       idleA?.removeEventListener('ended', onIdleEnded);
       idleB?.removeEventListener('ended', onIdleEnded);
       resp?.removeEventListener('ended', onRespEnded);
-      for (const url of blobsRef.current) URL.revokeObjectURL(url);
-      blobsRef.current = [];
+      resp?.removeEventListener('error', onRespError);
+      revokeIdle();
     };
-  }, [swapToStandby]);
+  }, [swapToStandby, revokeIdle, clearPendingStart]);
 
   useImperativeHandle(
     ref,
     () => ({
       loadIdle: async (urls, signal) => {
-        for (const url of urls) {
-          const blob = await fetch(url, { signal }).then((r) => r.blob());
-          if (signal.aborted) return;
-          blobsRef.current.push(URL.createObjectURL(blob));
+        revokeIdle();
+        const loaded: string[] = [];
+        let ok = false;
+        try {
+          for (const url of urls) {
+            const r = await fetch(url, { signal });
+            if (!r.ok) throw new Error(`idle ${r.status}`); // 404 본문을 영상 blob 으로 쓰지 않는다
+            const blob = await r.blob();
+            if (signal.aborted) return;
+            loaded.push(URL.createObjectURL(blob));
+          }
+          ok = true;
+        } finally {
+          if (!ok || signal.aborted) loaded.forEach((u) => URL.revokeObjectURL(u)); // 중단·실패한 부분 로드도 회수
         }
         if (signal.aborted) return;
+        blobsRef.current = loaded;
         playFirstIdle();
       },
       playResponse: (videoUrl, onReady) => {
-        if (activeRef.current) activeRef.current.style.display = 'none';
-        if (standbyRef.current) standbyRef.current.style.display = 'none';
         const video = responseRef.current;
         if (!video) return;
+        clearPendingStart(); // 이전 턴이 canplay 전에 실패했다면 그 리스너가 남아 있다 — 이중 음성 방지
+        responseActiveRef.current = true;
         video.muted = true; // autoplay 보장
-        video.style.display = 'block';
         video.src = videoUrl;
         const start = () => {
-          void video.play().catch((e) => console.error('[SoCall] video play failed:', e));
+          pendingStartRef.current = null;
+          show(video, true);
+          show(activeRef.current, false);
+          show(standbyRef.current, false);
+          void video.play().catch((e) => {
+            // 자동 재생 거부(iOS 저전력 등)는 error 이벤트가 없다 — ended 도 오지 않으므로 직접 복구
+            console.error('[SoCall] video play failed:', e);
+            if (responseActiveRef.current) cbRef.current.onResponseError();
+          });
           onReady();
         };
-        video.addEventListener('canplay', start, { once: true });
         if (video.readyState >= 3) {
-          // 이미 로드 완료(캐시)
-          video.removeEventListener('canplay', start);
-          start();
+          start(); // 이미 로드 완료(캐시)
+        } else {
+          pendingStartRef.current = start;
+          video.addEventListener('canplay', start, { once: true });
         }
       },
       endResponse: () => {
-        if (responseRef.current) responseRef.current.style.display = 'none';
+        clearPendingStart();
+        responseActiveRef.current = false;
+        show(responseRef.current, false);
         swapToStandby();
       },
     }),
-    [playFirstIdle, swapToStandby],
+    [playFirstIdle, swapToStandby, revokeIdle, clearPendingStart],
   );
 
   return (
     <div className="relative flex-1 min-h-0 bg-slate-900 overflow-hidden">
-      <video ref={idleARef} muted playsInline autoPlay className={VIDEO_CLASS} />
-      <video ref={idleBRef} muted playsInline className={VIDEO_CLASS} style={{ display: 'none' }} />
-      <video ref={responseRef} muted playsInline className={VIDEO_CLASS} style={{ display: 'none' }} />
+      <video ref={idleARef} muted playsInline autoPlay className={VIDEO_CLASS} style={{ opacity: 1 }} />
+      <video ref={idleBRef} muted playsInline className={VIDEO_CLASS} style={{ opacity: 0 }} />
+      <video ref={responseRef} muted playsInline className={VIDEO_CLASS} style={{ opacity: 0 }} />
 
       {loading && (
-        <div className="absolute inset-0 flex items-center justify-center bg-slate-900/40 backdrop-blur-sm">
+        <div className="absolute inset-0 flex items-center justify-center bg-slate-900/30">
           <div className="flex gap-2">
-            <span className="w-3 h-3 rounded-full bg-white/90 animate-bounce [animation-delay:-0.3s]" />
-            <span className="w-3 h-3 rounded-full bg-white/90 animate-bounce [animation-delay:-0.15s]" />
-            <span className="w-3 h-3 rounded-full bg-white/90 animate-bounce" />
+            <span className="w-3.5 h-3.5 rounded-full bg-white/90 animate-bounce [animation-delay:-0.3s]" />
+            <span className="w-3.5 h-3.5 rounded-full bg-white/90 animate-bounce [animation-delay:-0.15s]" />
+            <span className="w-3.5 h-3.5 rounded-full bg-white/90 animate-bounce" />
           </div>
         </div>
       )}

@@ -17,6 +17,7 @@ export interface WebAudio {
 export function useWebAudio(): WebAudio {
   const ctxRef = useRef<AudioContext | null>(null);
   const sourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const genRef = useRef(0);
 
   const ensureAudioContext = useCallback(() => {
     if (!ctxRef.current) {
@@ -32,6 +33,7 @@ export function useWebAudio(): WebAudio {
   }, []);
 
   const stopAudio = useCallback(() => {
+    genRef.current += 1; // 진행 중인 디코드도 무효화
     if (sourceRef.current) {
       try {
         sourceRef.current.stop();
@@ -47,9 +49,11 @@ export function useWebAudio(): WebAudio {
       const ctx = ctxRef.current;
       if (!ctx) return;
       stopAudio();
+      const gen = ++genRef.current; // 늦게 끝난 이전 디코드가 새 음성과 겹쳐 재생되지 않게(LOG D24 리뷰)
       try {
         const resp = await fetch(url);
         const audioBuffer = await ctx.decodeAudioData(await resp.arrayBuffer());
+        if (gen !== genRef.current) return;
         const source = ctx.createBufferSource();
         source.buffer = audioBuffer;
         source.connect(ctx.destination);

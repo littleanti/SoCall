@@ -3,6 +3,39 @@
 > 작성 규칙은 루트 [`CLAUDE.md`](../CLAUDE.md) GR-1을 따른다. 최신 항목이 맨 위, `Dn`은 이 파일 안에서만 통용되는 일련번호다.
 > 헤더: 미푸시 `## [Unreleased] — <작업일> · Dn. 제목` → 푸시 `## [<푸시일>] — Dn. 제목` (작업일이 푸시일과 다르면 `— <작업일> ·`를 남긴다).
 
+## [Unreleased] — 2026-12-05 · D24. 통화 UX 개선 — 즉시 입장·준비 화면·단계 표시·다시 보내기 [feat]
+- 상태: 완료
+- 배경: 사용자 요청(2026-12-05) "UX 개선". 지금은 "통화 시작"을 누르면 SetupPage 버튼이 "준비 중..."인 채로 30~60초(분석 + idle 3개) 멈춰 있고, 응답 한 턴도 20초 넘게 3-dot만 보인다. 어르신이 "고장 났나" 하고 이탈하기 쉬운 구간이다. 통화 중 실패하면 다시 입력해야 하고, 세션이 만료되면 빈 화면에 토스트만 뜬다.
+- 범위:
+  1. 즉시 입장 — `POST /api/session`은 업로드 검증·저장 후 바로 `{session_id}`를 돌려주고, 페르소나 분석(스레드)과 idle 생성(GPU 큐)을 **병렬** 백그라운드로 돌린다. `GET /api/session/{sid}` → `{state: preparing|ready|error, stage, idle_done, idle_total, persona_analyzed, error?}`, 같은 내용을 WS `session_state`로 푸시. 얼굴 미검출은 동기 422 대신 `state=error` + 안내.
+  2. "전화 거는 중..." 화면 — CallPage가 준비 중이면 사진(`/media/<sid>/source.jpg`)·펄스 링·단계 문구·경과 시간을 보이고 입력을 막는다. 준비가 끝나면 idle로 넘어간다. 오류면 사유 + "처음으로" 버튼.
+  3. 응답 단계 표시 — WS `job_stage {job_id, stage: llm|tts|video, response_text?}`(+ `/api/status`에도 `stage`·`response_text`). 상태 문구가 "생각하는 중 → 목소리 만드는 중 → 영상 만드는 중"으로 바뀌고, 응답 텍스트는 TTS 단계에서 먼저 대화창에 보인다.
+  4. 실패한 메시지 "다시 보내기" — 작업이 실패하면 서버가 그 턴이 넣은 history(사용자 메시지·응답)를 되돌리고, 프론트는 해당 말풍선에 "다시 보내기" 버튼을 단다(먼저 보인 응답 텍스트는 지운다).
+  5. 세션 만료/없음 안내 화면 — `/api/session/{sid}`·`/api/message` 404면 "통화가 끝났어요" + "처음으로".
+  6. 통화 종료 2단계 확인(첫 탭 → "한 번 더 누르면 끝나요" 3초), 영상 전환 크로스페이드(opacity), 통화 화면 글씨·터치 영역 확대(본문 16px+, 버튼 48px+).
+  7. SetupPage 사진·목소리 촬영/녹음 가이드 문구 + 클라이언트 측 크기 확인(15MB/30MB, 서버와 동일).
+- 문서 검토(4종):
+  - PRD — 변경 예정: FR-1(즉시 입장), FR-2(백그라운드 준비·오류 표시), FR-13/14(단계 표시·선표시), FR-16(다시 보내기), NFR-1(어르신 접근성 수치)에 반영.
+  - TRD — 변경 예정: §3.3(Session.state·롤백), §3.4(`GET /api/session/{sid}`, WS `session_state`·`job_stage`, `/api/session` 응답 계약), §5.2(api.ts), §5.4(준비 화면·단계·재전송·만료).
+  - PLAN — 변경 예정: M11 항목.
+  - LOG — 변경 예정: 본 항목.
+- 변경 파일(예정): `backend/{session_manager,server}.py`, `backend/tests/test_server.py`, `frontend/src/lib/{api,ws}.ts`, `frontend/src/hooks/{useJobRunner,useSessionPrep}.ts`, `frontend/src/components/{VideoStage,ChatLog,TextInputBar,VoicePanel,CallStatusScreen}.tsx`, `frontend/src/routes/{CallPage,SetupPage}.tsx`
+- 검증(예정): unittest(세션 상태 전이·병렬 준비·롤백·job_stage), `npm run build`, live: 세션 POST 즉시 응답 시간, 준비 화면 → idle 전환, 단계 문구 순서, 다시 보내기(키 없는 상태로 강제 실패), 만료 화면(없는 sid).
+- 재검토(②) 정정: (a) 클라이언트가 GET으로 상태를 읽은 뒤 WS가 붙기 전에 준비가 끝나면 `session_state`를 놓친다 → 준비 중에는 WS와 별개로 2초 폴링을 함께 돈다. (b) 준비 중에 메시지가 오면(딥링크·다른 탭) 응답 턴이 idle 생성 뒤에 줄 서고 페르소나도 미확정이다 → `/api/message`는 `state != ready`면 409 "아직 통화 준비 중이에요". (c) m4a 등 `audio/*` 허용은 서버 디코드(D25 `prepare_reference_audio`)가 있어야 동작한다 → D24 범위에서 빼고 D25로 옮긴다(커밋마다 동작하는 상태 유지). (d) 롤백은 큐에 여러 작업이 있을 때 남의 메시지를 지우면 안 된다 → 그 작업이 넣은 dict 객체를 기억했다가 identity로만 제거.
+- 실제 수행:
+  - 백엔드: `Session.state`(preparing|ready|error)·`persona_done`·`idle_done/idle_total`·`state_payload()`, `create_session`은 저장 + 정적 페르소나 등록 후 즉시 반환하고 `_prepare_persona`(I/O 풀 4)·`_prepare_idle`(GPU 큐 1)을 병렬 제출. `avatar.generate_idle_videos(on_video=)`로 k/N 진행을 알린다. `SessionNotReady` → `/api/message` 409. `Job.stage`·`history_refs` — 실패 턴은 그 작업이 넣은 dict만 identity로 롤백. 서버는 `set_session_listener` → WS `session_state`, 단계 → `job_stage`, 세션별 `asyncio.Lock`으로 송신 순서 보장. `GET /api/session/{sid}` 신설, `/api/status`에 `stage`·`response_text`.
+  - 프론트: `hooks/useSessionSocket`(WS 1개 소유·분배), `hooks/useSessionPrep`(GET + 2s 폴링 + WS, phase loading|preparing|ready|error|missing), `useJobRunner`(onStage·`ApiError.status`), `components/CallStatusScreen`(전화 거는 중·준비 오류·통화 끝남), `ChatLog`(failed + "↻ 다시 보내기"), `VideoStage`(opacity 300ms 크로스페이드·`onResponseError`), `CallPage` 재작성(단계 문구·tts 단계 응답 선표시·실패 시 선표시 제거·재전송·통화 종료 2단계), `TextInputBar`·`VoicePanel` 확대(본문 16px+, 버튼 48px), `SetupPage`(사진·목소리 가이드, 15/30MB 사전 확인, 버튼 문구 "파일을 올리는 중..."), `App.tsx` `<CallPage key={sessionId}/>`.
+  - D23 독립 리뷰 반영: ① 청크 업로드(Content-Length 없음)가 크기 상한을 우회 → 미들웨어가 받는 바이트를 세어 413 ② `get_session` touch를 락 안으로 ③ `run_coroutine_threadsafe` RuntimeError(루프 종료) 시 코루틴 close ④ 세션이 바뀌어도 이전 idle이 남음 → `key={sessionId}` 재마운트 + `loadIdle`이 기존 blob 먼저 해제 ⑤ 음성 재청취가 오류 문구를 즉시 덮음 → 2.5초 뒤 resume ⑥ 통화 종료 뒤 늦게 실패한 전송이 홈 화면에 토스트 → `useJobRunner` catch에서 busy 먼저 확인 ⑦ WS가 없는 sid에도 붙어 영원히 재연결 → 형식·존재 검증 후 close 4404, 클라이언트는 4404면 재연결 중지, 만료 때도 소켓을 4404로 닫음 ⑧ `/media`가 원본 목소리 `ref_audio.wav`를 내줌 → 클라이언트용 파일 화이트리스트 ⑨ 응답 영상 재생 오류 시 화면이 멈춤 → `onResponseError`로 안내 후 idle 복귀.
+- 예정 대비 차이: (1) 범위 7의 `audio/*`(m4a) 허용은 ②에서 D25로 옮겼다(SetupPage `accept`는 wav/mp3 유지). (2) `GET /api/session/{sid}` 응답에 예정한 `stage` 필드는 넣지 않았다 — `persona_done`·`idle_done/idle_total`로 문구를 만든다. (3) 준비 실패 세션은 즉시 지우지 않고 `state=error`로 두었다가 만료 정리 때 지운다(오류 화면이 사유를 읽을 수 있게). (4) 계획에 없던 것: D23 리뷰 반영 ①~⑨, 없는 세션 화면에서 `source.jpg` 404가 나던 것 → 사진은 세션 존재 확인(preparing·error) 뒤에만 요청.
+- 변경 파일: `backend/{session_manager,server,avatar}.py`, `backend/tests/test_server.py`, `frontend/src/App.tsx`, `frontend/src/lib/{api,ws}.ts`, `frontend/src/hooks/{useSessionSocket,useSessionPrep,useJobRunner,useWebAudio}.ts`(앞 둘 신규), `frontend/src/components/{CallStatusScreen,VideoStage,ChatLog,TextInputBar,VoicePanel}.tsx`(CallStatusScreen 신규), `frontend/src/routes/{CallPage,SetupPage}.tsx`, `docs/{PRD,TRD,PLAN,LOG}.md`, `README.md`, `AGENTS.md`.
+- 검증:
+  - unittest **40건 통과**(test_server 18: 비동기 준비·`session_state` 순서·준비 중 409·얼굴 미검출 → error·없는 sid 404·`job_stage` 3개 + `job_complete` 순서·실패 롤백·청크 업로드 413·미디어 화이트리스트·WS 4404 등). `npm run build`(tsc + vite) 통과.
+  - live API E2E(실제 Gemini·GPU): `POST /api/session` **0.12초** 응답 → WS `session_state` 분석 완료 10.8s → idle 1/3·2/3·3/3 → ready **53.1s**. 준비 중 메시지 409, `ref_audio.wav` 404·`source.jpg` 200, 없는 sid GET 404·WS close 4404, 50MB 청크 업로드 413. 메시지 → `job_stage` llm 0.0s → tts 3.7s(응답 텍스트 포함) → video 34.1s → `job_complete` 70.7s, 영상 H.264 200.
+  - Playwright: 없는 sid → "통화가 끝났어요" 화면(콘솔 오류 0 — `source.jpg` 404 수정 후). 새 세션 → "얼굴을 준비하고 있어요 (1/3→3/3)"·경과 초 → 38초에 통화 화면. 텍스트 전송 → "목소리를 만들고 있어요"(응답 말풍선 선표시) → "얼굴 영상을 만들고 있어요" → "말하는 중"(크로스페이드 중간 opacity 확인) → idle 복귀, 콘솔 오류 0. `/api/message`를 500으로 강제 실패 → 실패 말풍선 + "↻ 다시 보내기" + 토스트 → 재전송 시 같은 말풍선으로 "생각하고 있어요" 진행.
+  - D24 독립 리뷰(code-reviewer, CRITICAL/HIGH 0 · MEDIUM 2 · LOW 6) 반영 뒤 재검증: unittest 40 통과, build 통과, live 한 턴(단계 문구 → 재생 → idle 복귀, 콘솔 오류 0), **서버 재시작 → WS 4404 → 2초 안에 "통화가 끝났어요" 화면**.
+  - 미실행: 음성 모드 브라우저 회귀(마이크 필요), 모바일 실기기.
+- D24 리뷰 반영: (M1) 응답 영상이 canplay 전에 실패하면 `{once}` 리스너가 남아 다음 턴에 두 음성이 겹쳐 재생 → 대기 중 시작 콜백을 ref로 들고 `playResponse`·`endResponse`·오류 때 떼어 냄 + `useWebAudio` 세대 카운터(늦게 끝난 디코드 무시). (M2) 서버 재시작 등으로 작업이 사라지면 `getStatus` 404를 네트워크 오류로 삼켜 영원히 busy → 폴링 404면 `fail(…, 404)`(→ 만료 화면), WS 4404면 `onNotFound` → `prep.markMissing()`. (L) `video.play()` 거부(자동 재생 차단)도 `onResponseError`로 복구, 단계는 llm → tts → video 순으로만 진행(늦은 폴링이 문구를 되돌리지 않게), idle 로드 실패 시 blob 회수·`!r.ok`면 중단, 준비 오류 화면에서도 소켓 close(keepalive가 실패 세션을 살려 두지 않게), 받을 소켓이 없으면 `_broadcast`가 락을 만들지 않음, 오류 세션의 409 문구를 "통화를 준비하지 못했어요…"로 분리, 쓰이지 않는 `discard_session` 삭제, SetupPage 상수를 import 뒤로. 보류: 작업 POST 응답보다 먼저 온 `job_stage`는 버려진다(llm 문구 한 번 누락 가능 — 표시만의 문제).
+
 ## [Unreleased] — 2026-12-05 · D23. 코드 리팩토링 — 백엔드 모듈 분리·CallPage 분해 + 결함 수정 [chore]
 - 상태: 완료
 - 배경: 사용자 요청(2026-12-05) "코드 리팩토링". `pipeline.py`(LLM 제외 후에도 TTS·SadTalker·페르소나·호환 패치가 한 파일)와 `CallPage.tsx`(930줄, 영상·오디오·작업·음성 상태머신이 한 컴포넌트)가 비대하다. D21에서 기록한 알려진 한계(TRD §9)도 함께 고친다.

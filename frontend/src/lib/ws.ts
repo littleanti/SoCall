@@ -1,8 +1,11 @@
+import type { SessionState } from '@/lib/api';
+
 // WebSocket 캡슐화 (call.js connectWebSocket 이식 · TRD §5.3/§5.4).
 //
 // - ws/wss 는 location.protocol 로 스위치.
 // - 30s keepalive ping.
 // - 종료 시 ~3s 후 자동 재연결.
+// 메시지 종류: job_stage · job_complete · session_state (ServerMessage).
 // - idempotent: connect() 핸들이 살아있는 동안에는 소켓/인터벌이 1개만 유지된다.
 //   → React 18 StrictMode 이중 마운트나 connect 중복 호출에도 소켓/keepalive 누수 없음.
 
@@ -17,6 +20,21 @@ export interface JobCompleteMessage {
   error?: string;
 }
 
+/** 응답 작업 단계 진입 (llm → tts → video). tts 부터 response_text 가 함께 온다 (LOG D24). */
+export interface JobStageMessage {
+  type: 'job_stage';
+  job_id: string;
+  stage: 'llm' | 'tts' | 'video' | string;
+  response_text?: string;
+}
+
+/** 세션 준비 상태 변화 (LOG D24). */
+export interface SessionStateMessage extends SessionState {
+  type: 'session_state';
+}
+
+export type ServerMessage = JobCompleteMessage | JobStageMessage | SessionStateMessage;
+
 export interface WsHandle {
   /** 현재 소켓이 실제로 OPEN 상태인지 (call.js 의 readyState === WebSocket.OPEN 시맨틱). */
   isOpen: () => boolean;
@@ -26,6 +44,7 @@ export interface WsHandle {
 
 const KEEPALIVE_MS = 30_000;
 const RECONNECT_MS = 3_000;
+const WS_CLOSE_NOT_FOUND = 4404; // backend/server.py WS_CLOSE_NOT_FOUND
 
 /**
  * 세션 WebSocket 에 연결한다. onMessage 는 파싱된 메시지마다 호출된다.
@@ -33,7 +52,8 @@ const RECONNECT_MS = 3_000;
  */
 export function connect(
   sessionId: string,
-  onMessage: (msg: JobCompleteMessage) => void,
+  onMessage: (msg: ServerMessage) => void,
+  onNotFound?: () => void,
 ): WsHandle {
   let socket: WebSocket | null = null;
   let keepaliveId: ReturnType<typeof setInterval> | null = null;
@@ -60,17 +80,23 @@ export function connect(
 
     ws.onmessage = (event) => {
       try {
-        const msg = JSON.parse(event.data) as JobCompleteMessage;
+        const msg = JSON.parse(event.data) as ServerMessage;
         onMessage(msg);
       } catch {
         // ping/pong 등 비 JSON 프레임 무시
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       clearKeepalive();
       if (socket === ws) socket = null;
       if (closed) return;
+      // 4404: 서버에 세션이 없음(만료·재시작·잘못된 주소) — 재연결해도 소용없다. 호출부가 만료 화면으로 보낸다.
+      if (ev.code === WS_CLOSE_NOT_FOUND) {
+        closed = true;
+        onNotFound?.();
+        return;
+      }
       // ~3s 후 재연결 (call.js setTimeout(connectWebSocket, 3000) 이식)
       if (reconnectId === null) {
         reconnectId = setTimeout(() => {

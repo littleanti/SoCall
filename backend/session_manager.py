@@ -2,9 +2,12 @@
 세션 · 작업 관리 (TRD §3.3)
 
 - 세션마다 output/sessions/<sid>/ 디렉터리를 가진다. 대화·페르소나는 메모리에만 둔다(DR-6/7/8).
+- 세션은 만들자마자 돌려주고(state=preparing), 페르소나 분석(I/O 스레드)과 idle 생성(GPU 큐)을
+  병렬로 돌린다. 둘 다 끝나면 ready, idle 이 실패하면 error (LOG D24).
 - GPU 를 쓰는 일(idle 생성·응답 턴)은 모두 단일 워커 큐(_gpu, max_workers=1)로 직렬화한다.
-- 작업 상태가 바뀌면 등록된 리스너(server 의 WS 푸시)를 워커 스레드에서 부른다 — 폴링 없음.
-- 세션 만료는 마지막 활동 기준이며, 대기·처리 중 작업이 있는 세션은 지우지 않는다.
+- 상태가 바뀌면 등록된 리스너(server 의 WS 푸시)를 작업 스레드에서 부른다 — 폴링 없음.
+- 실패한 응답 턴은 그 턴이 넣은 history 를 되돌린다 → 사용자가 같은 말을 다시 보낼 수 있다.
+- 세션 만료는 마지막 활동 기준이며, 준비 중이거나 대기·처리 중 작업이 있는 세션은 지우지 않는다.
 """
 
 from __future__ import annotations
@@ -14,15 +17,15 @@ import os
 import shutil
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Callable
 
 from avatar import AvatarError
-from config import IDLE_VIDEO_COUNT, SESSION_DIR, SESSION_TTL_S
+from config import IDLE_VIDEO_COUNT, PERSONA_ANALYSIS_MAX_CHARS, SESSION_DIR, SESSION_TTL_S
 from llm import LLMError
-from persona import resolve_persona
+from persona import build_persona, parse_kakao_chat_tail, resolve_persona
 from pipeline import generate_idle_videos, run_turn, STAGE_TTS
 from tts import TTSError
 
@@ -31,6 +34,15 @@ logger = logging.getLogger(__name__)
 # 사용자에게 메시지를 그대로 보여도 되는 예외(키·대화 원문을 담지 않는다).
 _USER_FACING_ERRORS = (LLMError, TTSError, AvatarError)
 _GENERIC_ERROR = "응답을 만드는 중 문제가 생겼어요. 다시 말씀해 주세요."
+_GENERIC_PREP_ERROR = "통화 준비 중 문제가 생겼어요. 처음부터 다시 시도해 주세요."
+
+STATE_PREPARING = "preparing"
+STATE_READY = "ready"
+STATE_ERROR = "error"
+
+
+class SessionNotReady(Exception):
+    """준비가 끝나지 않은(또는 실패한) 세션에 메시지를 보냄."""
 
 
 @dataclass
@@ -42,6 +54,8 @@ class Job:
     video_filename: str | None = None
     audio_filename: str | None = None
     error: str | None = None
+    # 이 턴이 conversation_history 에 넣은 dict 들 — 실패 시 identity 로 되돌린다.
+    history_refs: list = field(default_factory=list, repr=False)
 
     @property
     def active(self) -> bool:
@@ -60,6 +74,12 @@ class Session:
     jobs: dict[str, Job] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
     last_active: float = field(default_factory=time.time)
+    # ── 준비 상태 (LOG D24) ──
+    state: str = STATE_PREPARING
+    persona_done: bool = False
+    idle_done: int = 0
+    idle_total: int = IDLE_VIDEO_COUNT
+    error: str | None = None
     # ── 페르소나 분석 (모두 in-memory 전용, DR-6/7/8) ──
     name: str = ""                         # 상대방(아바타) 이름
     my_name: str = ""                      # 나(노인 사용자) 이름
@@ -70,8 +90,22 @@ class Session:
     def has_active_jobs(self) -> bool:
         return any(j.active for j in list(self.jobs.values()))
 
+    def state_payload(self) -> dict:
+        """GET /api/session/{sid}·WS session_state 본문 — 페르소나 내용·대화는 싣지 않는다(DR-6/7)."""
+        payload = {
+            "state": self.state,
+            "persona_done": self.persona_done,
+            "persona_analyzed": self.persona_analyzed,
+            "idle_done": self.idle_done,
+            "idle_total": self.idle_total,
+        }
+        if self.error:
+            payload["error"] = self.error
+        return payload
+
 
 JobListener = Callable[[str, Job], None]
+SessionListener = Callable[[str, Session], None]
 
 
 class SessionManager:
@@ -79,21 +113,26 @@ class SessionManager:
         self._sessions: dict[str, Session] = {}
         self._lock = Lock()
         self._gpu = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu")  # GPU 직렬화
-        self._listener: JobListener | None = None
+        self._io = ThreadPoolExecutor(max_workers=4, thread_name_prefix="persona")  # 페르소나 분석(LLM)
+        self._job_listener: JobListener | None = None
+        self._session_listener: SessionListener | None = None
 
     # ── 리스너 ──
     def set_job_listener(self, listener: JobListener | None) -> None:
         """작업 상태가 바뀔 때(단계 진입·완료·오류) 워커 스레드에서 부를 함수를 등록한다."""
-        self._listener = listener
+        self._job_listener = listener
 
-    def _notify(self, session_id: str, job: Job) -> None:
-        listener = self._listener
+    def set_session_listener(self, listener: SessionListener | None) -> None:
+        """세션 준비 상태가 바뀔 때 작업 스레드에서 부를 함수를 등록한다."""
+        self._session_listener = listener
+
+    def _call(self, listener, *args) -> None:
         if listener is None:
             return
         try:
-            listener(session_id, job)
+            listener(*args)
         except Exception:
-            logger.exception("job listener failed (session %s job %s)", session_id, job.job_id)
+            logger.exception("listener failed")
 
     # ── 세션 ──
     def create_session(
@@ -104,10 +143,10 @@ class SessionManager:
         name: str = "",
         my_name: str = "",
     ) -> Session:
-        """세션을 만들고 파일을 저장한 뒤 페르소나를 정한다(분석은 best-effort, FR-35).
+        """파일을 저장하고 세션을 등록한 뒤 준비(분석 ∥ idle)를 백그라운드로 시작한다. 바로 돌아온다.
 
-        블로킹(LLM 호출) — server 는 스레드에서 부른다. 대화 원문·분석 결과·이름은 Session 에만
-        두고 어떤 파일에도 기록하지 않는다(DR-6/7/8).
+        준비가 끝나기 전 persona 는 정적 폴백이다. 대화 원문·분석 결과·이름은 Session 에만 두고
+        어떤 파일에도 기록하지 않는다(DR-6/7/8) — 원문은 분석 작업의 인자로만 넘긴다.
         """
         session_id = uuid.uuid4().hex[:12]
         session_dir = os.path.join(SESSION_DIR, session_id)
@@ -120,68 +159,102 @@ class SessionManager:
         with open(audio_path, "wb") as f:
             f.write(ref_audio_data)
 
-        persona = resolve_persona(chat_history, name=name, my_name=my_name)
-        # 관찰 로그: persona_analyzed(bool)만 — 자유 텍스트 인자 금지 (DR-7)
-        logger.info("session %s persona analyzed=%s", session_id, persona.analyzed)
-
         session = Session(
             session_id=session_id,
             session_dir=session_dir,
-            persona=persona.prompt,
+            persona=build_persona(parse_kakao_chat_tail(chat_history, PERSONA_ANALYSIS_MAX_CHARS)),
             source_image=image_path,
             ref_audio=audio_path,
             name=name,
             my_name=my_name,
-            persona_fields=persona.fields,
-            my_persona_fields=persona.my_fields,
-            persona_analyzed=persona.analyzed,
         )
         with self._lock:
             self._sessions[session_id] = session
+        self._io.submit(self._prepare_persona, session, chat_history)
+        self._gpu.submit(self._prepare_idle, session)
         return session
+
+    def _prepare_persona(self, session: Session, chat_history: str) -> None:
+        try:
+            persona = resolve_persona(chat_history, name=session.name, my_name=session.my_name)
+        except Exception:  # resolve_persona 는 예외를 내지 않지만, 준비가 멈추면 안 된다
+            logger.exception("persona preparation failed (session %s)", session.session_id)
+            persona = None
+        with self._lock:
+            if persona is not None:
+                session.persona = persona.prompt
+                session.persona_fields = persona.fields
+                session.my_persona_fields = persona.my_fields
+                session.persona_analyzed = persona.analyzed
+            session.persona_done = True
+            self._update_state_locked(session)
+        # 관찰 로그: persona_analyzed(bool)만 — 자유 텍스트 인자 금지 (DR-7)
+        logger.info("session %s persona analyzed=%s", session.session_id, session.persona_analyzed)
+        self._call(self._session_listener, session.session_id, session)
+
+    def _prepare_idle(self, session: Session) -> None:
+        def on_video(done: int) -> None:
+            with self._lock:
+                session.idle_done = done
+            self._call(self._session_listener, session.session_id, session)
+
+        try:
+            videos = generate_idle_videos(session.source_image, session.session_dir,
+                                          count=session.idle_total, on_video=on_video)
+            error = None
+        except AvatarError as e:
+            videos, error = [], str(e)
+        except Exception:
+            logger.exception("idle generation failed (session %s)", session.session_id)
+            videos, error = [], _GENERIC_PREP_ERROR
+        with self._lock:
+            if error is None:
+                session.idle_videos = videos
+                session.idle_done = len(videos)
+            else:
+                session.state = STATE_ERROR
+                session.error = error
+            self._update_state_locked(session)
+        self._call(self._session_listener, session.session_id, session)
+
+    @staticmethod
+    def _update_state_locked(session: Session) -> None:
+        if session.state != STATE_PREPARING:
+            return
+        if session.persona_done and session.idle_videos and session.idle_done >= session.idle_total:
+            session.state = STATE_READY
+            session.last_active = time.time()
 
     def get_session(self, session_id: str, touch: bool = True) -> Session | None:
         """세션 조회. touch=True(기본)면 마지막 활동 시각을 갱신한다 — API·WS 접근이 곧 활동."""
         with self._lock:
             session = self._sessions.get(session_id)
-        if session is not None and touch:
-            session.last_active = time.time()
+            if session is not None and touch:
+                session.last_active = time.time()  # 만료 판정과 경합하지 않게 락 안에서
         return session
 
     def touch(self, session_id: str) -> bool:
         return self.get_session(session_id) is not None
 
-    def discard_session(self, session_id: str) -> None:
-        """세션과 파일을 즉시 지운다(생성 직후 idle 실패 등)."""
-        with self._lock:
-            session = self._sessions.pop(session_id, None)
-        if session is not None:
-            shutil.rmtree(session.session_dir, ignore_errors=True)
-
-    # ── idle ──
-    def generate_idle(self, session_id: str) -> list[str]:
-        """idle 영상을 만든다(동기). GPU 를 쓰므로 직접 부르지 말고 submit_idle 을 쓴다."""
-        session = self.get_session(session_id, touch=False)
-        if session is None:
-            raise ValueError(f"Session not found: {session_id}")
-        idle_videos = generate_idle_videos(session.source_image, session.session_dir, count=IDLE_VIDEO_COUNT)
-        session.idle_videos = idle_videos
-        return idle_videos
-
-    def submit_idle(self, session_id: str) -> Future:
-        """idle 생성을 GPU 큐에 넣는다 — 다른 세션의 응답 작업과 SadTalker 가 겹치지 않는다."""
-        return self._gpu.submit(self.generate_idle, session_id)
-
     # ── 메시지 ──
     def submit_message(self, session_id: str, user_text: str) -> str:
-        """사용자 메시지를 기록하고 응답 턴을 GPU 큐에 넣는다. job_id 를 돌려준다."""
+        """사용자 메시지를 기록하고 응답 턴을 GPU 큐에 넣는다. job_id 를 돌려준다.
+
+        Raises:
+            ValueError: 세션 없음.  SessionNotReady: 준비 중이거나 준비 실패.
+        """
         session = self.get_session(session_id)
         if session is None:
             raise ValueError(f"Session not found: {session_id}")
+        if session.state != STATE_READY:
+            raise SessionNotReady(session.state)
 
         job = Job(job_id=uuid.uuid4().hex[:8])
-        session.jobs[job.job_id] = job
-        session.conversation_history.append({"role": "user", "content": user_text})
+        user_msg = {"role": "user", "content": user_text}
+        job.history_refs.append(user_msg)
+        with self._lock:  # history 는 GPU 워커(응답·롤백)와 요청 스레드가 함께 만진다
+            session.jobs[job.job_id] = job
+            session.conversation_history.append(user_msg)
         self._gpu.submit(self._run_pipeline, session, job)
         return job.job_id
 
@@ -191,10 +264,12 @@ class SessionManager:
         def on_stage(stage: str, text: str | None) -> None:
             job.stage = stage
             if stage == STAGE_TTS and text is not None:
-                # LLM 이 끝난 시점에 응답을 기록한다(이후 TTS·영상이 실패해도 대화 맥락은 유지).
                 job.response_text = text
-                session.conversation_history.append({"role": "assistant", "content": text})
-            self._notify(session.session_id, job)
+                reply = {"role": "assistant", "content": text}
+                job.history_refs.append(reply)
+                with self._lock:
+                    session.conversation_history.append(reply)
+            self._call(self._job_listener, session.session_id, job)
 
         try:
             result = run_turn(
@@ -210,16 +285,24 @@ class SessionManager:
             job.audio_filename = result.audio_filename
             job.video_filename = result.video_filename
             job.status = "done"
-        except _USER_FACING_ERRORS as e:
-            job.error = str(e)[-500:]
-            job.status = "error"
-        except Exception:
-            logger.exception("session %s job %s failed", session.session_id, job.job_id)
-            job.error = _GENERIC_ERROR
+        except Exception as e:
+            if isinstance(e, _USER_FACING_ERRORS):
+                job.error = str(e)[-500:]
+            else:
+                logger.exception("session %s job %s failed", session.session_id, job.job_id)
+                job.error = _GENERIC_ERROR
+            self._rollback(session, job)
             job.status = "error"
         finally:
             session.last_active = time.time()
-        self._notify(session.session_id, job)
+        self._call(self._job_listener, session.session_id, job)
+
+    def _rollback(self, session: Session, job: Job) -> None:
+        """실패한 턴이 넣은 메시지만 identity 로 지운다(큐의 다른 턴 메시지는 건드리지 않는다)."""
+        refs = {id(m) for m in job.history_refs}
+        with self._lock:
+            session.conversation_history[:] = [m for m in session.conversation_history if id(m) not in refs]
+        job.history_refs.clear()
 
     def get_job(self, session_id: str, job_id: str) -> Job | None:
         session = self.get_session(session_id)
@@ -229,12 +312,14 @@ class SessionManager:
 
     # ── 만료 ──
     def cleanup_expired(self, ttl: float = SESSION_TTL_S, now: float | None = None) -> list[str]:
-        """마지막 활동 후 ttl 초가 지난 세션을 지운다. 대기·처리 중 작업이 있으면 남긴다."""
+        """마지막 활동 후 ttl 초가 지난 세션을 지운다. 준비 중·작업 중이면 남긴다."""
         now = time.time() if now is None else now
         removed: list[Session] = []
         with self._lock:
             for sid, session in list(self._sessions.items()):
-                if now - session.last_active > ttl and not session.has_active_jobs():
+                if session.state == STATE_PREPARING or session.has_active_jobs():
+                    continue
+                if now - session.last_active > ttl:
                     removed.append(self._sessions.pop(sid))
         for session in removed:
             shutil.rmtree(session.session_dir, ignore_errors=True)

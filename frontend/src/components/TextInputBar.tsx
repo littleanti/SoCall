@@ -25,13 +25,13 @@ export default function TextInputBar({
         autoComplete="off"
         enterKeyHint="send"
         maxLength={MAX_MESSAGE_CHARS}
-        className="flex-1 min-w-0 px-4 py-2.5 rounded-full bg-slate-100 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-300"
+        className="flex-1 min-w-0 min-h-12 px-4 py-3 rounded-full bg-slate-100 border border-slate-200 text-base text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-300"
       />
       <button
         type="submit"
         disabled={disabled || !value.trim()}
         aria-label="전송"
-        className="flex-shrink-0 w-11 h-11 rounded-full bg-socall-gradient text-white flex items-center justify-center shadow-glow-sm disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
+        className="flex-shrink-0 w-12 h-12 text-lg rounded-full bg-socall-gradient text-white flex items-center justify-center shadow-glow-sm disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
       >
         ▶
       </button>

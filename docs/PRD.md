@@ -53,8 +53,8 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 > 각 항목 끝의 *구현*은 현재 코드 위치다.
 
 ### 4.1 세션 & 입력
-- FR-1. 인물 사진(jpg/png)·목소리 샘플(wav/mp3)·대화 내역(텍스트)을 올려 세션을 만든다. 사진 15MB·목소리 30MB를 넘거나 빈 파일이면 이유를 알려 준다(413/400, §D23). *구현: `server.py` `POST /api/session`, `SetupPage.tsx`*
-- FR-2. 세션 생성 직후 사진으로 idle 영상 N개(`IDLE_VIDEO_COUNT=3`)를 만든다. 사진에서 얼굴을 찾지 못하면 세션을 지우고 사진을 바꾸라고 안내한다(422, §D23). *구현: `session_manager.submit_idle`(GPU 큐) → `avatar.generate_idle_videos`*
+- FR-1. 인물 사진(jpg/png)·목소리 샘플(wav/mp3)·대화 내역(텍스트)을 올려 세션을 만든다. 사진 15MB·목소리 30MB를 넘거나 빈 파일이면 이유를 알려 준다(413/400 — 청크 전송 포함, 업로드 전 클라이언트도 같은 한도로 확인). 업로드가 끝나면 **바로 통화 화면으로 들어가고**(응답 ~0.1초) 준비는 백그라운드로 진행된다(§D24). SetupPage는 사진(정면·밝은 곳)·목소리(조용한 곳, 혼자 10초 이상) 가이드를 보여 준다. *구현: `server.py` `POST /api/session`, `SetupPage.tsx`*
+- FR-2. 세션 생성 직후 페르소나 분석과 idle 영상 N개(`IDLE_VIDEO_COUNT=3`) 생성을 병렬로 돌리고, 끝날 때까지 "전화 거는 중..." 화면(사진·펄스·단계 문구 "얼굴을 준비하고 있어요 (k/N)"·경과 시간)을 보여 준다. 준비가 끝나면 idle 영상으로 넘어간다. 사진에서 얼굴을 찾지 못하는 등 준비가 실패하면 같은 화면에서 사유와 "처음으로"를 보여 준다(동기 422 → `state=error`, §D24). 준비 중에는 메시지를 받지 않는다(409). *구현: `session_manager.create_session` → `_prepare_persona`(I/O 풀)·`_prepare_idle`(GPU 큐), `CallStatusScreen`, `hooks/useSessionPrep`*
 - FR-3. 대화 내역으로 통화용 시스템 프롬프트(페르소나)를 만든다 — 분석 성공 시 동적 프롬프트(FR-34), 실패 시 정적 프롬프트(FR-35). *구현: `persona.resolve_persona` → `build_call_persona_prompt` / `build_persona`*
 - FR-4. 시작 화면에 키 입력란을 두지 않는다. 대신 "대화 내역·메시지가 Google Gemini로 전송됨"을 고지한다(DR-1). *구현: `SetupPage.tsx` 고지 문구* (D22에서 BYOK 입력 제거)
 
@@ -71,10 +71,10 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 
 ### 4.4 실시간 통화 화면
 - FR-12. idle 영상을 더블 버퍼로 끊김 없이 순환 재생한다. *구현: `components/VideoStage`*
-- FR-13. 작업이 끝나면 응답 영상을 재생하고 음성은 Web Audio로 동기 재생한다. *구현: `VideoStage.playResponse`, `hooks/useWebAudio`*
-- FR-14. WebSocket으로 작업 완료를 받고, 소켓이 열려 있지 않으면 폴링(1.5s)으로 폴백한다(열려 있어도 5s 안전 폴링, §D23). 메시지는 500자까지. *구현: `lib/ws.ts`, `hooks/useJobRunner`, `server.py /ws`*
+- FR-13. 작업이 끝나면 응답 영상을 재생하고 음성은 Web Audio로 동기 재생한다. idle ↔ 응답 전환은 300ms 크로스페이드이고, 응답 영상이 재생되지 않으면 안내 후 idle로 돌아간다(멈춤 없음, §D24). *구현: `VideoStage.playResponse`, `hooks/useWebAudio`*
+- FR-14. WebSocket으로 작업 단계(`job_stage` llm → tts → video)와 완료를 받고, 소켓이 열려 있지 않으면 폴링(1.5s)으로 폴백한다(열려 있어도 5s 안전 폴링, §D23). 상태 문구가 "생각하고 있어요 → 목소리를 만들고 있어요 → 얼굴 영상을 만들고 있어요 → 말하는 중"으로 바뀌고, 응답 텍스트는 tts 단계에서 먼저 대화창에 보인다(§D24). 메시지는 500자까지. *구현: `lib/ws.ts`, `hooks/useSessionSocket`·`useJobRunner`, `server.py /ws`*
 - FR-15. 영상은 항상 muted 자동재생, AudioContext는 사용자 제스처 안에서 unlock한다(모바일 autoplay 정책). *구현: `useWebAudio.ensureAudioContext`*
-- FR-16. 대화 기록을 표시하고 세션 history를 불러온다. *구현: `CallPage`, `GET /api/history`*
+- FR-16. 대화 기록을 표시하고 세션 history를 불러온다. 응답 작업이 실패하면 서버가 그 턴의 history를 되돌리고, 실패한 말풍선에 "↻ 다시 보내기"를 단다(먼저 보인 응답 텍스트는 지운다, §D24). 세션이 없거나 만료되면 "통화가 끝났어요" + "처음으로" 화면을 보여 준다. *구현: `CallPage`, `ChatLog`, `GET /api/history`*
 - FR-17. 통화 상태머신은 useRef 기반 React로 구현하고, WS·타이머·blob URL·오디오·인식기를 정리한다(StrictMode 이중 마운트 안전). *구현: 각 훅·`VideoStage`의 cleanup (D23에서 단일 effect를 조각별로 분리)*
 
 ### 4.5 모바일 React UI
@@ -105,7 +105,7 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - FR-32. 분석은 같은 Gemini 키 풀로 무상태 1-shot 호출한다(JSON 모드 `responseMimeType=application/json` + JSON 강제 system 프롬프트). *구현: `persona.analyze_persona` → `llm.GeminiClient.generate(json_mode=True)`*
 - FR-33. `my_name`이 있으면 이중 분석(`{other_persona, my_persona}`), 없으면 단일 분석(평면). *구현: `build_persona_analysis_prompt`*
 - FR-34. 분석 결과로 통화 프롬프트를 만든다(말투 요약 + 2문장 이내·따뜻함·TTS 친화(이모지·괄호 금지)·`my_name` 호명·AI 비공개·지어내기 금지). *구현: `build_call_persona_prompt`*
-- FR-35. 분석 실패·JSON 파싱 실패·최소 유효성 미달이면 정적 `build_persona`로 폴백하고, `/api/session`은 분석 때문에 실패하지 않는다(200 + `session_id`; 얼굴 미검출·업로드 오류는 FR-1/FR-2). *구현: `persona.resolve_persona`*
+- FR-35. 분석 실패·JSON 파싱 실패·최소 유효성 미달이면 정적 `build_persona`로 폴백하고, 세션 준비는 분석 때문에 실패하지 않는다(정적 페르소나로 먼저 등록해 두고 분석 결과로 교체, §D24; 얼굴 미검출·업로드 오류는 FR-1/FR-2). *구현: `persona.resolve_persona`, `session_manager._prepare_persona`*
 - FR-36. `<think>` 블록·코드펜스·설명이 섞인 출력에서도 JSON을 추출한다. *구현: `persona.extract_json`*
 - FR-37. `/api/session` 응답에는 분석 메타(`persona_analyzed`)만 싣는다 — 페르소나 요약·어휘 인용·대화 원문은 싣지 않는다. *구현: `server.py`*
 
@@ -123,7 +123,7 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - DR-8. `name`/`my_name`은 in-memory 필드로만 두고 프롬프트 구성·호칭 외에 쓰지 않는다.
 
 ## 6. 비기능 요구사항 (NFR)
-- NFR-1. 모바일 우선, persora와 같은 계열의 React + Tailwind 디자인 토큰.
+- NFR-1. 모바일 우선, persora와 같은 계열의 React + Tailwind 디자인 토큰. 어르신 접근성: 통화 화면 본문 16px 이상, 입력·버튼 터치 영역 48px 이상, 통화 종료는 2단계 확인(3초 안에 한 번 더, §D24).
 - NFR-2. 단일 인스턴스(단일 GPU, in-memory 세션·WS)를 전제로 한다.
 - NFR-3. 키·대화·프롬프트를 콘솔·서버 로그에 남기지 않는다(음성 인식 로그는 오류 코드만).
 - NFR-4. 핀 고정 스택(`numpy<2.0.0`, `transformers==4.36.2`)을 깨지 않는다 — LLM은 `requests`로 REST를 직접 호출해 LangChain 계열 의존성을 두지 않는다(D22).

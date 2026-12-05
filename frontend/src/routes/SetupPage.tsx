@@ -8,6 +8,11 @@ import { createSession } from '@/lib/api';
 import { parseKakaoChatTail, MAX_CHAT_CHARS } from '@/lib/chatFile';
 import { useToast } from '@/components/Toast';
 
+// 서버 한도(backend/config.py MAX_PHOTO_BYTES·MAX_AUDIO_BYTES)와 같게 — 업로드 전에 미리 알린다(LOG D24).
+const MAX_PHOTO_MB = 15;
+const MAX_AUDIO_MB = 30;
+const tooBig = (file: File, mb: number) => file.size > mb * 1024 * 1024;
+
 export default function SetupPage() {
   const navigate = useNavigate();
   const { pushToast } = useToast();
@@ -88,6 +93,14 @@ export default function SetupPage() {
       setError('목소리 샘플을 선택해 주세요.');
       return;
     }
+    if (tooBig(photo, MAX_PHOTO_MB)) {
+      setError(`사진이 너무 커요. ${MAX_PHOTO_MB}MB 이하로 골라 주세요.`);
+      return;
+    }
+    if (tooBig(audio, MAX_AUDIO_MB)) {
+      setError(`목소리 파일이 너무 커요. ${MAX_AUDIO_MB}MB 이하로 골라 주세요.`);
+      return;
+    }
     if (!name.trim()) {
       setError('상대방 이름을 입력해 주세요.');
       return;
@@ -142,6 +155,7 @@ export default function SetupPage() {
               <span>사진 선택 (JPEG / PNG)</span>
             )}
           </label>
+          <p className="text-xs text-slate-500">정면을 바라보는 얼굴이 크게 나온, 밝은 곳에서 찍은 사진이 가장 자연스러워요.</p>
           {photo && (
             <p className="text-xs text-slate-500 truncate">
               <span aria-hidden>📎</span> {photo.name}
@@ -162,6 +176,7 @@ export default function SetupPage() {
             />
             <span className="truncate">오디오 파일 선택</span>
           </label>
+          <p className="text-xs text-slate-500">조용한 곳에서 그분 혼자 10초 이상 말씀하신 녹음이 목소리를 가장 잘 살려요.</p>
           {audio && audioPreview && (
             <>
               <p className="text-xs text-slate-500 truncate">
@@ -248,7 +263,7 @@ export default function SetupPage() {
           disabled={loading}
           className="w-full py-3.5 rounded-2xl bg-socall-gradient text-white font-semibold text-sm shadow-glow hover:opacity-90 active:scale-[.98] disabled:opacity-50 disabled:active:scale-100 transition-all"
         >
-          {loading ? '준비 중... (페르소나 분석 · idle 영상 생성)' : '통화 시작'}
+          {loading ? '파일을 올리는 중...' : '통화 시작'}
         </button>
 
         {error && (

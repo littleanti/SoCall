@@ -1,4 +1,4 @@
-import { Route, Routes } from 'react-router-dom';
+import { Route, Routes, useParams } from 'react-router-dom';
 import SetupPage from '@/routes/SetupPage';
 import CallPage from '@/routes/CallPage';
 
@@ -17,9 +17,15 @@ export default function App() {
       <main className="flex-1">
         <Routes>
           <Route path="/" element={<SetupPage />} />
-          <Route path="/call/:sessionId" element={<CallPage />} />
+          <Route path="/call/:sessionId" element={<CallPageForSession />} />
         </Routes>
       </main>
     </div>
   );
+}
+
+// 세션이 바뀌면 통화 화면을 새로 마운트한다 — 이전 세션의 idle 영상·대화·준비 상태가 섞이지 않게(LOG D24).
+function CallPageForSession() {
+  const { sessionId } = useParams<{ sessionId: string }>();
+  return <CallPage key={sessionId} />;
 }

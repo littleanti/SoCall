@@ -21,7 +21,7 @@
 | M8 | 문서 체계 재구성 | ✅ 완료 (2026-12-05) | D21 |
 | M9 | Gemini 단일 + 서버 키 풀 로테이션 | ✅ 완료 (2026-12-05) | D22 |
 | M10 | 코드 리팩토링 + 결함 수정 | ✅ 완료 (2026-12-05) | D23 |
-| M11 | UX 개선 | 예정 | D24 |
+| M11 | UX 개선 | ✅ | D24 |
 | M12 | 영상/음성 알고리즘 개선 | 예정 | D25 |
 | — | 유지보수 (SadTalker full·H.264, 로고, SetupPage 피드백) | ✅ | D13, D17, D18 |
 
@@ -83,7 +83,14 @@
 - [x] 10c 프론트 CallPage 분해 — hooks(useWebAudio·useVoiceInput·useJobRunner) + components(VideoStage·ChatLog·VoicePanel·TextInputBar)
 - [x] 10d 검증 — unittest 34, py_compile, npm run build, GPU 스모크, live API E2E, 브라우저 텍스트 흐름 (음성 모드 브라우저 회귀는 미실행)
 
-## M11 — UX 개선 (예정 — LOG D24)
+## M11 — UX 개선 ✅ 완료 (2026-12-05)
+- [x] 11a 즉시 입장 — `POST /api/session` 즉시 응답(실측 0.12s), 분석(I/O 풀)·idle(GPU 큐) 병렬 백그라운드, `GET /api/session/{sid}` + WS `session_state`, 준비 중 `/api/message` 409
+- [x] 11b 전화 거는 중 화면(사진·펄스·단계·경과 시간) · 준비 오류 화면 · 세션 만료 화면(`CallStatusScreen`)
+- [x] 11c 응답 단계 표시(WS `job_stage`) + 응답 텍스트 선표시(tts 단계)
+- [x] 11d 실패 메시지 다시 보내기(서버 history 롤백 — identity 기준)
+- [x] 11e 통화 종료 2단계 확인 · 크로스페이드 · 큰 글씨/터치 영역 · SetupPage 가이드·크기 확인
+- [x] 11f D23 리뷰 반영 — 청크 업로드 413, `/media` 화이트리스트(`ref_audio.wav` 비공개), WS 4404·만료 시 close, touch 락, 세션 바뀌면 CallPage 재마운트
+- [x] 11g 검증 — unittest 40, build, live API E2E, Playwright(준비 → idle, 단계 문구, 다시 보내기, 만료 화면)
 
 ## M12 — 영상/음성 알고리즘 개선 (예정 — LOG D25)
 

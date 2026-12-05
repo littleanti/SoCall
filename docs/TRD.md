@@ -105,38 +105,44 @@ class AvatarError;  class FaceNotFoundError(AvatarError)            # 얼굴 미
 ```
 
 ### 3.3 `backend/session_manager.py`
+
 ```python
-Job(job_id, status="pending"→"processing"→"done"|"error", stage=None|"llm"|"tts"|"video",
-    response_text, video_filename, audio_filename, error)          # .active = pending|processing
+Job(job_id=uuid4.hex[:8], status="pending"→"processing"→"done"|"error", stage=None|"llm"|"tts"|"video",
+    response_text, video_filename, audio_filename, error, history_refs)   # .active = pending|processing
 Session(session_id=uuid4.hex[:12], session_dir, persona, source_image="source.jpg",
         ref_audio="ref_audio.wav", idle_videos, conversation_history=[{role, content}], jobs,
+        state="preparing"|"ready"|"error", persona_done, idle_done, idle_total=IDLE_VIDEO_COUNT, error,
         created_at, last_active, name, my_name, persona_fields, my_persona_fields, persona_analyzed)
-SessionManager.create_session(photo, audio, chat_history, name="", my_name="")   # 블로킹(분석 LLM) — 스레드에서 호출
-SessionManager.get_session(sid, touch=True)   # 조회 = 활동, last_active 갱신
-SessionManager.submit_idle(sid) -> Future     # GPU 큐 (예전엔 기본 executor → 응답 작업과 SadTalker 동시 실행 위험)
-SessionManager.submit_message(sid, text)      # history에 user 추가 → GPU 큐에 run_turn
-SessionManager.set_job_listener(fn(sid, job)) # 단계 진입·완료·오류 때 GPU 워커 스레드에서 호출
-SessionManager.discard_session(sid)           # idle 실패 시 즉시 삭제
-SessionManager.cleanup_expired(ttl=SESSION_TTL_S)   # now - last_active > ttl 이고 활성 작업 없음
+Session.state_payload() -> {state, persona_done, persona_analyzed, idle_done, idle_total, error?}
+SessionManager(_gpu=ThreadPoolExecutor(1), _io=ThreadPoolExecutor(4))
+SessionManager.create_session(photo, audio, chat_history, name="", my_name="") -> Session
+    # 파일 저장 + 정적 페르소나로 등록 후 즉시 반환. _prepare_persona(I/O 풀)·_prepare_idle(GPU 큐) 병렬 제출
+SessionManager.get_session(sid, touch=True)   # 조회 = 활동, last_active 갱신(락 안 — 만료 판정과 경합 없음)
+SessionManager.submit_message(sid, text)      # state != ready → SessionNotReady. history에 user 추가 → GPU 큐에 run_turn
+SessionManager.set_job_listener(fn(sid, job))         # 단계 진입·완료·오류 — GPU 워커 스레드에서 호출
+SessionManager.set_session_listener(fn(sid, session)) # 분석 완료·idle k/N·ready·error — 워커 스레드에서 호출
+SessionManager.cleanup_expired(ttl=SESSION_TTL_S)   # now - last_active > ttl, 준비 중·활성 작업 세션은 건너뜀
 ```
-- 응답 텍스트는 `on_stage("tts")` 시점에 history에 넣는다(이후 TTS·영상이 실패해도 맥락 유지 — 기존 동작).
+- 상태 전이(LOG D24): `persona_done` 이고 idle 영상이 있고 `idle_done >= idle_total`이면 `ready`. idle 생성 실패(`AvatarError` — 얼굴 미검출·SadTalker 불가)는 그 문구로, 그 밖의 예외는 고정 문구 + `logger.exception`으로 `error`. 실패 세션은 만료 정리 때 지운다. 분석 실패는 정적 페르소나를 유지할 뿐 상태를 막지 않는다(FR-35).
+- 응답 텍스트는 `on_stage("tts")` 시점에 history에 넣는다. 작업이 어느 단계에서든 실패하면 그 작업이 넣은 dict(`job.history_refs`)만 **identity로** 지운다 — 큐에 줄 선 다른 턴의 메시지는 남는다(LOG D24, 예전엔 실패해도 남겨 두었다).
 - `job.error`: `LLMError`·`TTSError`·`AvatarError`는 메시지 그대로, 그 밖의 예외는 고정 문구 + 서버 로그(`logger.exception`).
 
 ### 3.4 `backend/server.py` — HTTP/WS 계약
 
 | 경로 | 요청 | 응답 |
 |---|---|---|
-| `POST /api/session` | multipart `photo`(≤15MB), `audio`(≤30MB), `chat_history`, `name?`, `my_name?` | `{session_id, persona_analyzed}` — 분석 + idle 생성 완료 후 응답. 413 크기 초과, 400 빈 파일, 422 얼굴 미검출, 503 SadTalker 불가 |
+| `POST /api/session` | multipart `photo`(≤15MB), `audio`(≤30MB), `chat_history`, `name?`, `my_name?` | `{session_id, state:"preparing"}` — 검증·저장 후 즉시(실측 0.12s). 413 크기 초과(청크 전송 포함), 400 빈 파일 |
+| `GET /api/session/{sid}` | — | `state_payload()` — `{state, persona_done, persona_analyzed, idle_done, idle_total, error?}` (404 "통화가 끝났거나 찾을 수 없어요.") |
 | `GET /api/idle/{sid}` | — | `{idle_videos: ["/media/<sid>/idle_0.mp4", …]}` |
-| `POST /api/message` | JSON `{session_id, text}` (text ≤ 500자) | `{job_id}` (400 형식·빈 값·길이, 404 세션 없음) |
-| `GET /api/status/{sid}/{job}` | — | `{status}` + done `video_url, audio_url, response_text` / error `error` |
+| `POST /api/message` | JSON `{session_id, text}` (text ≤ 500자) | `{job_id}` (400 형식·빈 값·길이, 404 세션 없음, 409 준비 중·준비 실패 — 문구 구분) |
+| `GET /api/status/{sid}/{job}` | — | `{status, stage?, response_text?}` 진행 중 / done `video_url, audio_url, response_text` / error `error` |
 | `GET /api/history/{sid}` | — | `{messages: [{role, content}]}` |
-| `GET /media/{sid}/{file}` | sid `[0-9a-f]{12}`, file `[A-Za-z0-9_.-]+\.(mp4\|wav\|jpg)` (fullmatch) | mp4 / wav / jpg, 형식 위반·없음 404 |
-| `WS /ws/{sid}` | 클라이언트 `ping`(30s) — 받을 때마다 세션 touch | `{type:"job_complete", job_id, status, video_url?, audio_url?, response_text?, error?}` |
+| `GET /media/{sid}/{file}` | sid `[0-9a-f]{12}`, file `idle_\d{1,2}.mp4 \| response_[0-9a-f]{8}.(mp4\|wav) \| source.jpg` (fullmatch) | mp4 / wav / jpg. 그 밖(원본 `ref_audio.wav`·idle 무음 wav 포함)·없음 404 |
+| `WS /ws/{sid}` | 클라이언트 `ping`(30s) — 받을 때마다 세션 touch. 없는 세션·형식 위반은 accept 후 **close 4404**(클라이언트 재연결 중지), 만료 때도 4404로 닫는다 | `{type:"session_state", …state_payload}` · `{type:"job_stage", job_id, stage, response_text?}`(tts부터 텍스트) · `{type:"job_complete", job_id, status, video_url?, audio_url?, response_text?, error?}` |
 | `GET /{path}` | — | dist 실제 파일 또는 `index.html`, 미빌드 시 503 |
 - 오류 본문은 항상 `{error: "<사용자용 문구>"}`(프론트 `jsonOrThrow`가 그대로 토스트).
-- `/api/session`: 업로드를 1MB씩 읽어 상한 초과 시 중단하고, 순수 ASGI 미들웨어가 `Content-Length > 사진+목소리+2MB`면 본문을 읽기 전에 413. 분석은 `run_in_threadpool`, idle은 `asyncio.wrap_future(manager.submit_idle(...))` — 이벤트 루프를 막지 않는다(실측: 세션 생성 42.7초 동안 다른 요청 84건 최대 34ms).
-- 완료 푸시: lifespan이 루프를 잡고 `set_job_listener(_on_job_update)` — GPU 워커가 완료 메시지를 스냅샷으로 만들어 `run_coroutine_threadsafe`로 루프에 넘긴다(작업당 1초 폴링 모니터 폐지). lifespan이 `SESSION_CLEANUP_INTERVAL_S`마다 `cleanup_expired`를 스레드에서 돌린다.
+- `/api/session`: 업로드를 1MB씩 읽어 상한 초과 시 중단한다. 순수 ASGI 미들웨어 `_SessionBodyLimit`가 `Content-Length > 사진+목소리+2MB`면 본문을 읽기 전에 413, Content-Length가 없으면(청크 전송) 받는 바이트를 세다가 넘는 순간 읽기를 끊고 앱 응답을 버린 뒤 413(LOG D24). 파일 저장은 `run_in_threadpool`, 준비는 매니저 백그라운드 — 이벤트 루프를 막지 않는다.
+- 푸시: lifespan이 루프를 잡고 `set_job_listener(_on_job_update)`(단계 → `job_stage`, 끝 → `job_complete`)·`set_session_listener(_on_session_update)`(→ `session_state`). 워커 스레드가 메시지를 스냅샷으로 만들어 `run_coroutine_threadsafe`로 넘기고(루프가 닫혔으면 코루틴을 닫고 버림), `_broadcast`는 세션별 `asyncio.Lock`으로 보내는 순서를 지킨다. lifespan이 `SESSION_CLEANUP_INTERVAL_S`마다 `cleanup_expired`를 스레드에서 돌리고 만료 세션의 소켓을 4404로 닫는다.
 - 로그: `logging.basicConfig(INFO)` — 앱 로거(`session_manager`·`llm`)의 INFO가 보인다.
 
 ## 4. LLM — Gemini 단일 + 서버 키 풀 로테이션 (`backend/llm.py`, LOG D22)
@@ -169,14 +175,14 @@ GeminiClient.generate(system, messages, json_mode=False, max_output_tokens=512, 
 frontend/src/
 ├── main.tsx · App.tsx · index.css
 ├── lib/ api.ts · ws.ts · speech.ts · chatFile.ts
-├── hooks/ useJobRunner.ts · useVoiceInput.ts · useWebAudio.ts
-├── components/ VideoStage.tsx · ChatLog.tsx · VoicePanel.tsx · TextInputBar.tsx · Toast.tsx
+├── hooks/ useSessionSocket.ts · useSessionPrep.ts · useJobRunner.ts · useVoiceInput.ts · useWebAudio.ts
+├── components/ CallStatusScreen.tsx · VideoStage.tsx · ChatLog.tsx · VoicePanel.tsx · TextInputBar.tsx · Toast.tsx
 ├── routes/ SetupPage.tsx · CallPage.tsx
 └── types/ speech.d.ts
 ```
 
 ### 5.2 `lib/api.ts`
-`createSession(FormData)`, `sendMessage(sid, text)`, `getStatus(sid, job)`, `getIdle(sid)`, `getHistory(sid)` — 오류 응답의 `{error}`를 Error 메시지로 던진다. FormData Content-Type 수동 지정 금지.
+`createSession(FormData) -> {session_id, state}`, `getSession(sid) -> SessionState`, `sendMessage(sid, text)`, `getStatus(sid, job)`(`stage` 포함), `getIdle(sid)`, `getHistory(sid)` — 오류 응답의 `{error}`를 `ApiError(message, status)`로 던진다(404 → 만료 화면 판단, LOG D24). FormData Content-Type 수동 지정 금지. `lib/ws.ts`의 `connect(sid, onMessage(ServerMessage), onNotFound?)`는 `session_state`·`job_stage`·`job_complete` 유니언을 넘기고, close 코드 4404면 재연결하지 않고 `onNotFound`를 부른다(→ 만료 화면). `useJobRunner` 폴링도 404면 작업을 실패로 끝낸다(서버 재시작 대비).
 
 ### 5.2b (D22에서 폐지) `lib/keyStore.ts`
 사용자 키 입력(BYOK)을 없애면서 `keyStore.ts`·`KeyInput.tsx`·`lib/config.ts`를 삭제했다.
@@ -189,15 +195,18 @@ frontend/src/
 | AudioContext unlock | 전송·음성 진입 제스처 안에서 동기(useEffect 금지 — iOS) |
 | 세션 ID / 종료 | `useParams()` / `navigate('/')` + cleanup |
 
-### 5.4 CallPage 상태머신 (LOG D23 분해)
-- `LOADING → IDLE ⇄ WAITING → PLAYING → IDLE` (음성: `LISTENING → WAITING → PLAYING → LISTENING`).
+### 5.4 CallPage 상태머신 (LOG D23 분해, D24 준비·단계·재전송)
+- 준비: `useSessionPrep` phase `loading → preparing → ready | error | missing`. ready 전에는 `CallStatusScreen`(사진은 세션 존재가 확인된 preparing·error에서만 요청, 펄스·"얼굴을 준비하고 있어요 (k/N)"·경과 초·"처음으로"). 상태는 GET + 2s 폴링(WS가 붙기 전 전이를 놓치지 않게)과 WS `session_state`를 함께 받고, 끝난 phase는 덮어쓰지 않는다. 404 → missing("통화가 끝났어요").
+- 통화: `IDLE ⇄ WAITING(llm → tts → video 문구) → PLAYING → IDLE` (음성: `LISTENING → WAITING → PLAYING → LISTENING`). tts 단계에서 응답 말풍선을 먼저 띄우고, 실패하면 그 말풍선을 지우고 사용자 말풍선을 `failed`로 표시("↻ 다시 보내기" — 같은 말풍선으로 재전송), 상태 문구는 2.5초 뒤 음성 재청취가 덮는다. 통화 종료는 2단계(3초).
+- `App.tsx`는 `<CallPage key={sessionId}/>`로 세션이 바뀌면 다시 마운트한다(이전 세션의 idle·대화가 섞이지 않게).
 - `CallPage`는 화면 상태(status·loading·sending·messages·input)와 조각 연결만 맡는다:
 
 | 조각 | 책임 |
 |---|---|
-| `components/VideoStage` (forwardRef) | 비디오 3개(idle-a/idle-b/response), idle blob objectURL 무작위 순환·`display` 토글 스왑. 핸들 `loadIdle(urls, signal)` · `playResponse(url, onReady)` · `endResponse()` |
+| `hooks/useSessionSocket` | 세션 WS 1개 소유 — 메시지를 prep·jobs의 `handleMessage`로 분배 |
+| `components/VideoStage` (forwardRef) | 비디오 3개(idle-a/idle-b/response), idle blob objectURL 무작위 순환, opacity 300ms 크로스페이드. 핸들 `loadIdle(urls, signal)`(기존 blob 먼저 해제) · `playResponse(url, onReady)` · `endResponse()`, 응답 영상 오류 → `onResponseError`(멈춤 대신 idle 복귀) |
 | `hooks/useWebAudio` | 응답 음성 `decodeAudioData` 재생, AudioContext는 제스처 안 동기 unlock |
-| `hooks/useJobRunner` | `submit`→`POST /api/message`→WS `job_complete`. `busy`는 전송부터 재생 종료 `finish()`까지(job_id 받기 전 구간 포함 — 이중 전송 창 제거). WS 미연결 1.5s 폴링, 연결 중에도 5s 안전 폴링(재연결 사이 유실 대비). job_id보다 먼저 온 완료 메시지는 보관 후 매칭(즉시 실패 경합) |
+| `hooks/useJobRunner` | `submit`→`POST /api/message`→WS `job_stage`(중복 단계 무시)·`job_complete`. `busy`는 전송부터 재생 종료 `finish()`까지(job_id 받기 전 구간 포함 — 이중 전송 창 제거). WS 미연결 1.5s 폴링, 연결 중에도 5s 안전 폴링(재연결 사이 유실 대비). job_id보다 먼저 온 완료 메시지는 보관 후 매칭(즉시 실패 경합) |
 | `hooks/useVoiceInput` | §11 반-이중 루프·B1~B5, `resume()`은 응답 종료·작업 오류 뒤 음성 모드면 다시 청취 |
 | `ChatLog` · `VoicePanel`(+`ModeToggle`·`InsecureContextNotice`) · `TextInputBar`(`maxLength=500`) | 표시 전용 |
 - 응답 영상 muted + Web Audio, `canplay`에서 영상·소리 동시 시작. 콜백은 ref 미러(재연결·재생성 없음).
@@ -223,11 +232,11 @@ python backend/server.py                        # repo 루트에서, :8000
 ## 9. 보안
 - 키는 `backend/.env`(gitignore)에만, `x-goog-api-key` 헤더로 전송, 로그엔 순번만(DR-3). 대화는 Google로 전송(DR-1).
 - XSS: React 텍스트 렌더링. 로그: 키·대화·프롬프트 금지, 페르소나 로그는 bool/enum(DR-7).
-- 입력 경계(D23): `/media` sid·파일명 fullmatch 검증, 업로드 15MB/30MB·본문 Content-Length 상한, 메시지 500자, `/api/message` 본문 타입 검증. 내부 예외 문자열은 사용자에게 보내지 않는다(고정 문구 + 서버 로그).
+- 입력 경계(D23·D24): `/media` sid·파일명 fullmatch **화이트리스트**(클라이언트용 idle mp4·응답 mp4/wav·source.jpg만 — 원본 목소리 `ref_audio.wav`는 서빙하지 않음), 업로드 15MB/30MB·본문 상한(Content-Length + 청크 바이트 계수), 메시지 500자, `/api/message` 본문 타입 검증, WS sid 형식·존재 검증(4404). 내부 예외 문자열은 사용자에게 보내지 않는다(고정 문구 + 서버 로그).
 - 해소된 한계(D21 기록 → D23): `/media` 형식 미검증, 업로드 크기 무제한, `/api/session` 이벤트 루프 블로킹.
 
 ## 10. 테스트 전략
-- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_server.py`(미디어 검증·업로드 제한·메시지 검증·얼굴 미검출·WS 푸시·만료 12). 서버 import가 torch를 끌어오지 않아 약 1초.
+- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_server.py`(미디어 화이트리스트·업로드 제한(청크 포함)·메시지 검증·비동기 준비와 `session_state` 순서·준비 중 409·얼굴 미검출 → error·`job_stage` 순서·실패 롤백·WS 4404·만료 18). 서버 import가 torch를 끌어오지 않아 약 1초.
 - 정적 게이트: `npm run build`, `python -m py_compile backend/*.py`. 변경마다 적대적 리뷰.
 - live(GPU·브라우저 필요)는 `RUNBOOK.md` — 5a LLM 경로, 5b 모바일 재생, 5c 딥링크·WS, 6 음성, 6g 트리아지.
 

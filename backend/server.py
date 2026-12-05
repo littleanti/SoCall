@@ -19,14 +19,13 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 
-from avatar import AvatarError, FaceNotFoundError
 from config import (
     FASTAPI_HOST, FASTAPI_PORT,
     SESSION_DIR, DIST_DIR,
     SESSION_TTL_S, SESSION_CLEANUP_INTERVAL_S,
     MAX_PHOTO_BYTES, MAX_AUDIO_BYTES, MAX_MESSAGE_CHARS,
 )
-from session_manager import Job, SessionManager
+from session_manager import Job, Session, SessionManager, SessionNotReady
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("socall.server")
@@ -37,9 +36,13 @@ manager = SessionManager()
 _ws_connections: dict[str, set[WebSocket]] = {}
 # 워커 스레드가 WS 푸시를 넘길 이벤트 루프 (lifespan 에서 설정).
 _loop: asyncio.AbstractEventLoop | None = None
+# 세션별 전송 락 — 한 소켓에 동시 send 를 막고 job_stage → job_complete 순서를 지킨다(asyncio.Lock 은 FIFO).
+_send_locks: dict[str, asyncio.Lock] = {}
 
 SESSION_ID_RE = re.compile(r"[0-9a-f]{12}")
-MEDIA_FILE_RE = re.compile(r"[A-Za-z0-9_.-]+\.(mp4|wav|jpg)")
+# 클라이언트에 내주는 파일만 — 원본 목소리(ref_audio.wav)·idle 무음 wav 는 서빙하지 않는다(LOG D24).
+MEDIA_FILE_RE = re.compile(r"(?:idle_\d{1,2}\.(mp4)|response_[0-9a-f]{8}\.(mp4|wav)|source\.(jpg))")
+WS_CLOSE_NOT_FOUND = 4404  # 세션 없음 — 클라이언트는 재연결하지 않는다
 MEDIA_TYPES = {"mp4": "video/mp4", "wav": "audio/wav", "jpg": "image/jpeg"}
 _MB = 1024 * 1024
 # multipart 전체 상한(파일 둘 + 대화 내역·폼 여유). Content-Length 로 본문을 읽기 전에 거른다.
@@ -65,15 +68,36 @@ def job_complete_message(session_id: str, job: Job) -> dict:
     return msg
 
 
-def _on_job_update(session_id: str, job: Job) -> None:
-    """GPU 워커 스레드에서 불린다. 메시지를 지금 스냅샷으로 만들어 루프에 넘긴다."""
-    if job.status not in ("done", "error"):
-        return
+def job_stage_message(job: Job) -> dict:
+    msg = {"type": "job_stage", "job_id": job.job_id, "stage": job.stage}
+    if job.response_text:
+        msg["response_text"] = job.response_text
+    return msg
+
+
+def _push(session_id: str, msg: dict) -> None:
+    """작업 스레드에서 루프로 WS 메시지를 넘긴다(스냅샷은 호출부가 만든다)."""
     loop = _loop
     if loop is None or loop.is_closed():
         return
-    msg = job_complete_message(session_id, job)
-    asyncio.run_coroutine_threadsafe(_broadcast(session_id, msg), loop)
+    coro = _broadcast(session_id, msg)
+    try:
+        asyncio.run_coroutine_threadsafe(coro, loop)
+    except RuntimeError:  # 종료 중 루프가 닫힘 — 보낼 곳이 없다
+        coro.close()
+
+
+def _on_job_update(session_id: str, job: Job) -> None:
+    """GPU 워커 스레드에서 불린다 — 단계 진입은 job_stage, 끝나면 job_complete."""
+    if job.status in ("done", "error"):
+        _push(session_id, job_complete_message(session_id, job))
+    elif job.stage:
+        _push(session_id, job_stage_message(job))
+
+
+def _on_session_update(session_id: str, session: Session) -> None:
+    """준비 상태 변화(분석 완료·idle 진행·ready·error)를 WS session_state 로."""
+    _push(session_id, {"type": "session_state", **session.state_payload()})
 
 
 def _drop_ws(session_id: str, ws: WebSocket) -> None:
@@ -86,11 +110,15 @@ def _drop_ws(session_id: str, ws: WebSocket) -> None:
 
 
 async def _broadcast(session_id: str, msg: dict) -> None:
-    for ws in list(_ws_connections.get(session_id, ())):
-        try:
-            await ws.send_json(msg)
-        except Exception:
-            _drop_ws(session_id, ws)
+    if not _ws_connections.get(session_id):
+        return  # 받을 소켓이 없다 — 만료 뒤 늦게 온 푸시가 락을 다시 만들지 않게
+    lock = _send_locks.setdefault(session_id, asyncio.Lock())
+    async with lock:
+        for ws in list(_ws_connections.get(session_id, ())):
+            try:
+                await ws.send_json(msg)
+            except Exception:
+                _drop_ws(session_id, ws)
 
 
 @asynccontextmanager
@@ -98,6 +126,7 @@ async def lifespan(app: FastAPI):
     global _loop
     _loop = asyncio.get_running_loop()
     manager.set_job_listener(_on_job_update)
+    manager.set_session_listener(_on_session_update)
 
     async def cleanup_loop():
         while True:
@@ -108,7 +137,12 @@ async def lifespan(app: FastAPI):
                 logger.exception("session cleanup failed")
                 continue
             for sid in expired:
-                _ws_connections.pop(sid, None)
+                _send_locks.pop(sid, None)
+                for ws in list(_ws_connections.pop(sid, ())):
+                    try:
+                        await ws.close(code=WS_CLOSE_NOT_FOUND)
+                    except Exception:
+                        pass
             if expired:
                 logger.info("expired sessions removed: %d", len(expired))
 
@@ -118,6 +152,7 @@ async def lifespan(app: FastAPI):
     finally:
         task.cancel()
         manager.set_job_listener(None)
+        manager.set_session_listener(None)
         _loop = None
 
 
@@ -125,22 +160,62 @@ app = FastAPI(title="SoCall", lifespan=lifespan)
 
 
 class _SessionBodyLimit:
-    """POST /api/session 의 Content-Length 가 상한을 넘으면 본문을 읽기 전에 413 (순수 ASGI)."""
+    """POST /api/session 본문이 상한을 넘으면 413 (순수 ASGI).
+
+    - Content-Length 가 있으면 본문을 읽기 전에 바로 거른다.
+    - 없으면(청크 전송) 받는 바이트를 세다가 넘는 순간 읽기를 끊고(disconnect 로 위장) 앱의 응답을
+      버린 뒤 413 을 보낸다 — 멀티파트 파서가 상한 없이 임시 파일에 쓰는 것을 막는다(LOG D24).
+    """
 
     def __init__(self, app):
         self.app = app
 
+    @staticmethod
+    def _too_large():
+        return _error(
+            f"업로드 파일이 너무 커요 (사진 {MAX_PHOTO_BYTES // _MB}MB, 목소리 {MAX_AUDIO_BYTES // _MB}MB까지).",
+            413,
+        )
+
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and scope["method"] == "POST" and scope["path"] == "/api/session":
-            length = dict(scope.get("headers") or []).get(b"content-length", b"")
-            if length.isdigit() and int(length) > MAX_SESSION_BODY:
-                resp = _error(
-                    f"업로드 파일이 너무 커요 (사진 {MAX_PHOTO_BYTES // _MB}MB, 목소리 {MAX_AUDIO_BYTES // _MB}MB까지).",
-                    413,
-                )
-                await resp(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
+        if not (scope["type"] == "http" and scope["method"] == "POST" and scope["path"] == "/api/session"):
+            await self.app(scope, receive, send)
+            return
+        length = dict(scope.get("headers") or []).get(b"content-length", b"")
+        if length.isdigit() and int(length) > MAX_SESSION_BODY:
+            await self._too_large()(scope, receive, send)
+            return
+
+        received = 0
+        exceeded = False
+        started = False
+
+        async def counting_receive():
+            nonlocal received, exceeded
+            if exceeded:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > MAX_SESSION_BODY:
+                    exceeded = True
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def guarded_send(message):
+            nonlocal started
+            if exceeded and not started:
+                return  # 앱이 만든 오류 응답 대신 아래에서 413 을 보낸다
+            started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, guarded_send)
+        except Exception:
+            if not exceeded:
+                raise
+        if exceeded and not started:
+            await self._too_large()(scope, receive, send)
 
 
 app.add_middleware(_SessionBodyLimit)
@@ -180,39 +255,31 @@ async def create_session(
     name: str = Form(""),              # 상대방(아바타) 이름 — 빈값이면 분석 생략·정적 폴백(422 회귀 방지)
     my_name: str = Form(""),           # 나의 이름 — 선택(이중 분석 트리거)
 ):
-    """세션 생성 + 페르소나 분석 + idle 영상 생성."""
+    """세션 생성 — 업로드를 검증·저장하고 바로 돌려준다. 분석·idle 준비는 백그라운드(LOG D24).
+
+    준비 상황은 GET /api/session/{sid} 또는 WS session_state 로 본다.
+    """
     try:
         photo_data = await _read_upload(photo, MAX_PHOTO_BYTES, "사진")
         audio_data = await _read_upload(audio, MAX_AUDIO_BYTES, "목소리")
     except _UploadError as e:
         return _error(e.message, e.status)
 
-    # 페르소나 분석(LLM, 수 초~수십 초)은 스레드에서 — 이벤트 루프를 막지 않는다.
-    # 대화 원문·분석 페르소나·name/my_name 은 Session 에만 보관(응답·로그·디스크 미포함, DR-6/7/8).
+    # 파일 쓰기(최대 수십 MB)는 스레드에서. 대화 원문·이름은 Session 에만(응답·로그·디스크 미포함, DR-6/7/8).
     session = await run_in_threadpool(
         manager.create_session, photo_data, audio_data, chat_history,
         name=name.strip(), my_name=my_name.strip(),
     )
+    return JSONResponse({"session_id": session.session_id, "state": session.state})
 
-    # idle 영상은 GPU 큐에서 — 다른 세션의 응답 작업과 겹치지 않는다.
-    try:
-        await asyncio.wrap_future(manager.submit_idle(session.session_id))
-    except FaceNotFoundError as e:
-        manager.discard_session(session.session_id)
-        return _error(str(e), 422)
-    except AvatarError as e:
-        manager.discard_session(session.session_id)
-        return _error(str(e), 503)
-    except Exception:
-        logger.exception("idle generation failed (session %s)", session.session_id)
-        manager.discard_session(session.session_id)
-        return _error("통화 준비 중 문제가 생겼어요. 잠시 후 다시 시도해 주세요.", 500)
 
-    # 분석 메타만 노출 — 페르소나 요약·어휘 인용·대화 원문은 미포함 (DR-6/7).
-    return JSONResponse({
-        "session_id": session.session_id,
-        "persona_analyzed": session.persona_analyzed,
-    })
+@app.get("/api/session/{session_id}")
+async def get_session_state(session_id: str):
+    """준비 상태 — {state: preparing|ready|error, persona_done, persona_analyzed, idle_done, idle_total, error?}"""
+    session = manager.get_session(session_id)
+    if session is None:
+        return _error("통화가 끝났거나 찾을 수 없어요.", 404)
+    return JSONResponse(session.state_payload())
 
 
 @app.get("/api/idle/{session_id}")
@@ -247,6 +314,10 @@ async def send_message(request: Request):
         return _error("Session not found", 404)
     try:
         job_id = manager.submit_message(session_id, text)
+    except SessionNotReady as e:
+        if e.args and e.args[0] == "error":
+            return _error("통화를 준비하지 못했어요. 처음 화면에서 다시 시작해 주세요.", 409)
+        return _error("아직 통화 준비 중이에요. 잠시만 기다려 주세요.", 409)
     except ValueError:  # 조회 직후 만료된 드문 경합
         return _error("Session not found", 404)
     return JSONResponse({"job_id": job_id})
@@ -261,6 +332,10 @@ async def get_status(session_id: str, job_id: str):
     msg = job_complete_message(session_id, job)
     msg.pop("type")
     msg.pop("job_id")
+    if job.active:  # 진행 중이면 단계·선표시 텍스트도 (WS 미연결 폴링 경로, LOG D24)
+        msg["stage"] = job.stage
+        if job.response_text:
+            msg["response_text"] = job.response_text
     return JSONResponse(msg)
 
 
@@ -286,7 +361,8 @@ async def serve_media(session_id: str, filename: str):
     file_path = os.path.join(SESSION_DIR, session_id, filename)
     if not os.path.isfile(file_path):
         return _error("File not found", 404)
-    return FileResponse(file_path, media_type=MEDIA_TYPES[m.group(1)])
+    ext = next(g for g in m.groups() if g)
+    return FileResponse(file_path, media_type=MEDIA_TYPES[ext])
 
 
 # ──────────────────────────────────────────────
@@ -296,8 +372,11 @@ async def serve_media(session_id: str, filename: str):
 @app.websocket("/ws/{session_id}")
 async def websocket_endpoint(websocket: WebSocket, session_id: str):
     await websocket.accept()
+    # 없는 세션이면 4404 로 닫는다 — 클라이언트는 재연결을 멈추고 "통화 종료" 화면으로 간다(LOG D24).
+    if not SESSION_ID_RE.fullmatch(session_id) or not manager.touch(session_id):
+        await websocket.close(code=WS_CLOSE_NOT_FOUND)
+        return
     _ws_connections.setdefault(session_id, set()).add(websocket)
-    manager.touch(session_id)
     try:
         while True:
             # 클라이언트 keepalive(30s ping) — 통화 화면이 열려 있는 동안 세션을 살려 둔다.

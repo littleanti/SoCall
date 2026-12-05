@@ -4,6 +4,8 @@
 /** /api/status 응답. job 진행 상태에 따라 필드가 달라진다. */
 export interface JobStatus {
   status: 'pending' | 'processing' | 'done' | 'error' | string;
+  /** processing 중 단계 (LOG D24) */
+  stage?: 'llm' | 'tts' | 'video' | string | null;
   video_url?: string;
   audio_url?: string;
   response_text?: string;
@@ -18,7 +20,15 @@ export interface Msg {
   [key: string]: unknown;
 }
 
-/** 응답 본문에 error 필드가 있으면 그것을, 없으면 상태 텍스트로 Error 를 던진다. */
+/** HTTP 오류 — status 로 404(세션 없음)·409(준비 중) 등을 구분한다. */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+/** 응답 본문에 error 필드가 있으면 그것을, 없으면 상태 텍스트로 ApiError 를 던진다. */
 async function jsonOrThrow<T>(resp: Response): Promise<T> {
   let data: unknown = null;
   try {
@@ -31,15 +41,30 @@ async function jsonOrThrow<T>(resp: Response): Promise<T> {
       data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `요청 실패 (${resp.status})`;
-    throw new Error(message);
+    throw new ApiError(message, resp.status);
   }
   return data as T;
 }
 
-/** /api/session 응답. 분석 메타는 선택 필드(페르소나 요약·대화 원문은 미포함, DR-6/7). */
+/** /api/session 응답 — 바로 돌아오고 준비는 백그라운드(LOG D24). */
 export interface CreateSessionResult {
   session_id: string;
-  persona_analyzed?: boolean;
+  state: SessionState['state'];
+}
+
+/** GET /api/session/{sid} · WS session_state — 페르소나 내용·대화 원문은 미포함(DR-6/7). */
+export interface SessionState {
+  state: 'preparing' | 'ready' | 'error';
+  persona_done: boolean;
+  persona_analyzed: boolean;
+  idle_done: number;
+  idle_total: number;
+  error?: string;
+}
+
+export async function getSession(sessionId: string): Promise<SessionState> {
+  const resp = await fetch(`/api/session/${sessionId}`);
+  return jsonOrThrow<SessionState>(resp);
 }
 
 /**

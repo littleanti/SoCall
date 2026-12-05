@@ -94,8 +94,9 @@ SoCall/
 │             ▼                                               │
 │  ┌──────────────────────────────────────────────────────┐   │
 │  │  2. 세션 생성 (backend/session_manager.py)           │   │
-│  │                                                      │   │
+│  │     → 즉시 {session_id, state:"preparing"} 응답      │   │
 │  │  - 세션 디렉토리 생성, 파일 저장                     │   │
+│  │  - 아래 두 작업을 백그라운드 병렬 실행(WS session_state)│   │
 │  │  - analyze_persona() → 대화 내역 분석 후 동적 시스템 │   │
 │  │    프롬프트 생성 (best-effort, 실패 시 build_persona  │   │
 │  │    정적 폴백 — 세션 생성은 항상 성공)                │   │
@@ -107,6 +108,7 @@ SoCall/
 │  ┌──────────────────────────────────────────────────────┐   │
 │  │  3. 통화 화면 (React SPA: /call/:sessionId)          │   │
 │  │     frontend/src/routes/CallPage.tsx                 │   │
+│  │  - 준비 중엔 "전화 거는 중..." 화면, ready면 idle    │   │
 │  │                                                      │   │
 │  │  ┌─ 초기화 ──────────────────────────┐               │   │
 │  │  │ - idle 영상 프리로드 (Blob URL)   │               │   │
@@ -177,13 +179,14 @@ SoCall/
 
 | 메서드 | 경로 | 설명 |
 |--------|------|------|
-| `POST` | `/api/session` | 세션 생성 (사진, 음성, 대화내역 업로드, `name` 상대방 이름, 선택적 `my_name`). 응답에 `persona_analyzed`(bool) 포함. 사진 15MB·목소리 30MB 상한(413), 얼굴 미검출 422 |
+| `POST` | `/api/session` | 세션 생성 (사진, 음성, 대화내역 업로드, `name` 상대방 이름, 선택적 `my_name`). 저장 후 즉시 `{session_id, state:"preparing"}` — 분석·idle 생성은 백그라운드. 사진 15MB·목소리 30MB 상한(413, 청크 전송 포함) |
+| `GET` | `/api/session/{session_id}` | 준비 상태 `{state: preparing\|ready\|error, persona_done, persona_analyzed, idle_done, idle_total, error?}` (없으면 404) |
 | `GET` | `/api/idle/{session_id}` | idle 영상 URL 목록 |
-| `POST` | `/api/message` | 사용자 메시지 전송(최대 500자) → GPU 큐에 응답 턴 등록 |
-| `GET` | `/api/status/{session_id}/{job_id}` | 작업 상태 폴링 |
+| `POST` | `/api/message` | 사용자 메시지 전송(최대 500자) → GPU 큐에 응답 턴 등록. 준비 중이면 409 |
+| `GET` | `/api/status/{session_id}/{job_id}` | 작업 상태 폴링(진행 중엔 `stage`·`response_text`) |
 | `GET` | `/api/history/{session_id}` | 대화 기록 조회 |
-| `GET` | `/media/{session_id}/{filename}` | 미디어 파일 서빙 (mp4, wav, jpg — sid·파일명 형식 검증) |
-| `WS` | `/ws/{session_id}` | WebSocket 실시간 작업 완료 알림 |
+| `GET` | `/media/{session_id}/{filename}` | 미디어 파일 서빙 — `idle_N.mp4`·`response_<id>.mp4/wav`·`source.jpg`만(원본 목소리는 비공개) |
+| `WS` | `/ws/{session_id}` | 실시간 알림 — `session_state`(준비 진행) · `job_stage`(llm/tts/video) · `job_complete`. 없는 세션은 close 4404 |
 | `GET` | `/{full_path:path}` | React SPA 서빙 + 딥링크 폴백 (`frontend/dist/index.html`) |
 
 ---
