@@ -1,12 +1,10 @@
 // 설정/업로드 화면 (upload.html 이식). WIREFRAMES §2 / §6(Phase 7).
-// photo + audio + 대화 상대(name/my_name) + chat_history(붙여넣기/.txt 첨부) + KeyInput
+// photo + audio + 대화 상대(name/my_name) + chat_history(붙여넣기/.txt 첨부)
 // → FormData multipart POST /api/session → /call/:id.
 
 import { useRef, useState, useEffect, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
-import KeyInput from '@/components/KeyInput';
 import { createSession } from '@/lib/api';
-import { getApiKey } from '@/lib/keyStore';
 import { parseKakaoChatTail, MAX_CHAT_CHARS } from '@/lib/chatFile';
 import { useToast } from '@/components/Toast';
 
@@ -109,9 +107,6 @@ export default function SetupPage() {
       fd.append('name', name.trim());
       const trimmedMyName = myName.trim();
       if (trimmedMyName) fd.append('my_name', trimmedMyName);
-      // 키는 keyStore 단일 출처에서 가져온다(KeyInput 이 저장).
-      const apiKey = getApiKey();
-      if (apiKey) fd.append('api_key', apiKey);
 
       const { session_id } = await createSession(fd);
       navigate(`/call/${session_id}`);
@@ -242,8 +237,11 @@ export default function SetupPage() {
           )}
         </div>
 
-        {/* Gemini 키 (선택) */}
-        <KeyInput />
+        {/* 데이터 전송 고지 (DR-1) — 답변은 서버가 Google Gemini 로 생성한다 */}
+        <p className="rounded-xl px-4 py-3 bg-amber-50 border border-amber-200 text-xs text-amber-700 leading-relaxed">
+          대화 내역과 통화 중 메시지는 답변을 만들기 위해 Google Gemini로 전송돼요. 사진·목소리는 이 서버에서만 처리되고,
+          통화가 끝나고 1시간이 지나면 지워져요.
+        </p>
 
         <button
           type="submit"

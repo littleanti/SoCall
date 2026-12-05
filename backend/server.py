@@ -53,17 +53,16 @@ async def create_session(
     chat_history: str = Form(...),
     name: str = Form(""),              # 상대방(아바타) 이름 — 선택(빈값→정적 폴백, 422 회귀 방지)
     my_name: str = Form(""),           # 나의 이름 — 선택(이중 분석 트리거)
-    api_key: str | None = Form(None),  # 선택 입력: Gemini 키 (in-memory 전용, 미응답)
 ):
     """세션 생성 + 페르소나 분석 + idle 영상 생성"""
     photo_data = await photo.read()
     audio_data = await audio.read()
 
-    # 주의: api_key·대화 원문·분석 페르소나·name/my_name 은 manager 로만 전달되어 Session 에
+    # 주의: 대화 원문·분석 페르소나·name/my_name 은 manager 로만 전달되어 Session 에
     # in-memory 보관됨. 응답·로그·디스크에 절대 포함하지 않음 (DR-6/7/8).
     session = manager.create_session(
         photo_data, audio_data, chat_history,
-        api_key=api_key, name=name.strip(), my_name=my_name.strip(),
+        name=name.strip(), my_name=my_name.strip(),
     )
 
     # idle 영상 생성 (동기, GPU 작업이므로 스레드에서 실행)
@@ -74,7 +73,6 @@ async def create_session(
     return JSONResponse({
         "session_id": session.session_id,
         "persona_analyzed": session.persona_analyzed,
-        "persona_provider": session.persona_provider,
     })
 
 
@@ -126,8 +124,6 @@ async def get_status(session_id: str, job_id: str):
         result["video_url"] = f"/media/{session_id}/{job.video_filename}"
         result["audio_url"] = f"/media/{session_id}/{job.audio_filename}"
         result["response_text"] = job.response_text
-        if job.llm_provider:  # 사용 제공자 표시 (선택). 키는 절대 미포함.
-            result["llm_provider"] = job.llm_provider
     elif job.status == "error":
         result["error"] = job.error
     return JSONResponse(result)
@@ -196,8 +192,6 @@ async def _monitor_job(session_id: str, job_id: str):
                 msg["video_url"] = f"/media/{session_id}/{job.video_filename}"
                 msg["audio_url"] = f"/media/{session_id}/{job.audio_filename}"
                 msg["response_text"] = job.response_text
-                if job.llm_provider:  # FR-22 상태 뱃지용. 키는 절대 미포함.
-                    msg["llm_provider"] = job.llm_provider
             else:
                 msg["error"] = job.error
 

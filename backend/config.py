@@ -1,4 +1,5 @@
 import os
+import re
 
 # === 경로 설정 ===
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))   # .../SoCall/backend
@@ -23,49 +24,39 @@ SADTALKER_PREPROCESS = "full"
 FASTAPI_HOST = "0.0.0.0"
 FASTAPI_PORT = 8000
 
-# === LLM 설정 (하이브리드: Gemini 기본 + Ollama 폴백) ===
-GEMINI_MODEL = "gemini-3.1-flash-lite"   # 기본 제공자 (확정, persora와 동일)
-OLLAMA_MODEL = "gemma4"                # 폴백 제공자 (기존 LLM_MODEL)
-LLM_MODEL = OLLAMA_MODEL                  # 하위호환 별칭 (기존 임포트 보존)
+# === LLM 설정 (Gemini 단일 + 서버 키 풀 로테이션, TRD §4 / LOG D22) ===
+# 비밀값은 backend/.env 에 둔다(.gitignore 대상). 형식은 backend/.env.example 참고.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(BASE_DIR, ".env"))
+except ImportError:  # python-dotenv 미설치 — 환경변수만 사용
+    pass
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _parse_keys(raw: str) -> list[str]:
+    """쉼표·줄바꿈·공백으로 구분된 키 목록 → 중복 제거한 리스트(순서 유지)."""
+    seen, keys = set(), []
+    for k in re.split(r"[,;\s]+", raw):
+        k = k.strip().strip('"').strip("'")
+        if k and k not in seen:
+            seen.add(k)
+            keys.append(k)
+    return keys
+
+
+GEMINI_API_KEYS = _parse_keys(os.environ.get("GEMINI_API_KEYS", ""))
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.1-flash-lite"
+GEMINI_TIMEOUT_S = _env_float("GEMINI_TIMEOUT_S", 30.0)          # 한 키로 한 번 시도할 때의 읽기 타임아웃
+GEMINI_KEY_COOLDOWN_S = _env_float("GEMINI_KEY_COOLDOWN_S", 60.0)  # 429 받은 키를 쉬게 하는 최소 시간
+GEMINI_THINKING_BUDGET = 0      # 추론 끔 — 통화 응답 지연 단축
 LLM_TEMPERATURE = 0.7
-GEMINI_API_KEY_HELP_URL = "https://aistudio.google.com/app/apikey"
-GEMINI_THINKING_BUDGET = 0                # gemini-* 지연 단축 (라이브러리 지원 확인 후)
-
-
-def _resolve_ollama_base_url():
-    """Ollama 접속용 base_url 을 환경변수에서 안전하게 정규화한다.
-
-    WHY: 서버 리슨용으로 OLLAMA_HOST=0.0.0.0 이 설정돼 있으면, langchain_ollama /
-    ollama 파이썬 클라이언트가 이를 '접속 대상' 주소로 사용한다. 0.0.0.0(또는 ::)은
-    바인드(리슨) 주소로는 유효하지만 접속 대상으로는 유효하지 않아 Windows 에서
-    ConnectError [WinError 10049] "requested address is not valid in its context" 가
-    발생한다. 따라서 와일드카드 호스트를 루프백(127.0.0.1)으로 치환하고, 스킴/포트가
-    없으면 보충해 항상 완전한 접속 URL 을 돌려준다.
-    """
-    raw = os.environ.get("OLLAMA_HOST", "").strip()
-    if not raw:
-        return "http://127.0.0.1:11434"
-
-    # 스킴이 없으면 http:// 를 붙여 urlsplit 이 host/port 를 제대로 파싱하도록 한다.
-    if "://" not in raw:
-        raw = "http://" + raw
-
-    from urllib.parse import urlsplit, urlunsplit
-
-    parts = urlsplit(raw)
-    host = parts.hostname or "127.0.0.1"
-    port = parts.port or 11434
-
-    # 와일드카드 바인드 주소 → 루프백으로 치환 (접속 대상으로 유효하지 않음).
-    if host in ("0.0.0.0", "::", "[::]"):
-        host = "127.0.0.1"
-
-    netloc = f"{host}:{port}"
-    return urlunsplit((parts.scheme or "http", netloc, "", "", ""))
-
-
-# Ollama 접속 base_url (OLLAMA_HOST 환경변수와 무관하게 항상 유효한 접속 대상).
-OLLAMA_BASE_URL = _resolve_ollama_base_url()
 
 # 페르소나 분석 입력 상한(단일 출처). 프론트 MAX_CHAT_CHARS 와 동일하게 유지한다(TRD §12).
 PERSONA_ANALYSIS_MAX_CHARS = 6000

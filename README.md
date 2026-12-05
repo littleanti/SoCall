@@ -23,8 +23,8 @@ SoCall/
 │   ├── vite.config.ts      # base:'/', dev proxy(/api·/media·/ws → :8000)
 │   ├── src/
 │   │   ├── routes/         # SetupPage(업로드), CallPage(통화 상태머신 + 음성 모드)
-│   │   ├── lib/            # api.ts, ws.ts, speech.ts(음성 인식), chatFile.ts, keyStore.ts, config.ts
-│   │   ├── components/     # Toast, KeyInput
+│   │   ├── lib/            # api.ts, ws.ts, speech.ts(음성 인식), chatFile.ts
+│   │   ├── components/     # Toast
 │   │   └── types/          # speech.d.ts (Web Speech API ambient 타입)
 │   └── dist/               # 빌드 산출물 — FastAPI가 서빙 (gitignored, 항상 빌드)
 ├── assets/             # 샘플 데이터
@@ -55,7 +55,7 @@ SoCall/
 | 서버 | FastAPI + Uvicorn (React `dist/` 정적 서빙 포함) |
 | 프론트엔드 | React 18 + TypeScript + Vite + Tailwind (모바일 SPA) |
 | 실시간 통신 | WebSocket (폴링 fallback) |
-| LLM | **Gemini 기본 + Ollama(`qwen3:4b`) 폴백** (서버사이드 하이브리드, 사용자 키는 시작 시 입력) via LangChain (`langchain-google-genai` + `langchain-ollama`) |
+| LLM | **Google Gemini `gemini-3.1-flash-lite`** — 서버 `backend/.env`의 키 풀을 429·타임아웃·5xx 시 로테이션 (`backend/llm.py`, REST 직접 호출) (`langchain-google-genai` + `langchain-ollama`) |
 | STT (음성 입력) | 브라우저 Web Speech API (`webkitSpeechRecognition`, ko-KR) — 통화 중 음성/텍스트 토글, 백엔드 무변경·미지원 시 텍스트 폴백 |
 | TTS | Coqui TTS (`xtts_v2` multilingual, 음성 클로닝) |
 | 토킹헤드 | SadTalker (사진 + 음성 → 입 움직이는 영상) |
@@ -76,7 +76,7 @@ SoCall/
 │  │  - 인물 사진 업로드 (jpg/png)                        │   │
 │  │  - 목소리 샘플 업로드 (wav/mp3)                      │   │
 │  │  - 대화 내역 입력 (텍스트)                           │   │
-│  │  - (선택) Gemini API 키 입력                         │   │
+│  │  - (키 입력 없음 — 서버 키 풀 사용)                   │   │
 │  │  - [통화 시작] 클릭                                  │   │
 │  └──────────┬───────────────────────────────────────────┘   │
 │             │ POST /api/session                              │
@@ -120,7 +120,7 @@ SoCall/
 │  │                                                      │   │
 │  │  Step 1: LLM 텍스트 생성 (pipeline.py)               │   │
 │  │  - 페르소나 시스템 프롬프트 + 최근 10턴 대화         │   │
-│  │  - 키 有→Gemini / 無·실패→Ollama(qwen3:4b) → 응답   │   │
+│  │  - Gemini(키 풀 로테이션) → 응답                     │   │
 │  │           │                                          │   │
 │  │           ▼                                          │   │
 │  │  Step 2: TTS 음성 합성 (pipeline.py)                 │   │
@@ -149,7 +149,7 @@ SoCall/
 `pipeline.py`는 모든 AI 모델과 전처리 결과를 전역 싱글턴으로 캐싱하여 응답 속도를 최적화합니다:
 
 - `get_tts_model()` — XTTS v2를 CUDA/CPU 디바이스에 한 번만 로드
-- `get_llm()` — ChatOllama 인스턴스를 한 번만 생성
+- `llm.get_client()` — Gemini 키 풀 클라이언트를 한 번만 생성(스레드 안전)
 - `get_sadtalker_models()` — SadTalker 3개 모델(CropAndExtract, Audio2Coeff, AnimateFromCoeff)을 한 번만 로드 (직접 import, subprocess 미사용)
 - `_source_image_cache` — 소스 이미지의 3DMM 전처리 결과를 영구 캐시 디렉토리에 저장하여 동일 이미지에 대해 얼굴 검출 생략
 
@@ -166,13 +166,13 @@ SoCall/
 
 | 메서드 | 경로 | 설명 |
 |--------|------|------|
-| `POST` | `/api/session` | 세션 생성 (사진, 음성, 대화내역 업로드, `name` 상대방 이름, 선택적 `my_name`·`api_key`). 응답에 `persona_analyzed`(bool)·`persona_provider`(enum\|null) 포함 |
+| `POST` | `/api/session` | 세션 생성 (사진, 음성, 대화내역 업로드, `name` 상대방 이름, 선택적 `my_name`). 응답에 `persona_analyzed`(bool)·`persona_provider`(enum\|null) 포함 |
 | `GET` | `/api/idle/{session_id}` | idle 영상 URL 목록 |
 | `POST` | `/api/message` | 사용자 메시지 전송 → 파이프라인 시작 |
-| `GET` | `/api/status/{session_id}/{job_id}` | 작업 상태 폴링 (`llm_provider` 포함) |
+| `GET` | `/api/status/{session_id}/{job_id}` | 작업 상태 폴링 |
 | `GET` | `/api/history/{session_id}` | 대화 기록 조회 |
 | `GET` | `/media/{session_id}/{filename}` | 미디어 파일 서빙 (mp4, wav) |
-| `WS` | `/ws/{session_id}` | WebSocket 실시간 작업 완료 알림 (`llm_provider` 포함) |
+| `WS` | `/ws/{session_id}` | WebSocket 실시간 작업 완료 알림 |
 | `GET` | `/{full_path:path}` | React SPA 서빙 + 딥링크 폴백 (`frontend/dist/index.html`) |
 
 ---
@@ -184,8 +184,7 @@ SoCall/
 - Python 3.10+
 - **Node.js (프론트엔드 빌드에 필요)** — `frontend/dist`는 gitignore되어 있어 항상 빌드해야 함
 - CUDA 지원 GPU (필수, NVIDIA)
-- Ollama 실행 중 (`ollama serve` & `ollama pull qwen3:4b`) — LLM 폴백용
-- (선택) Gemini API 키 — 기본 제공자. 시작 화면에서 입력 (미입력 시 Ollama 사용)
+- Gemini API 키(1개 이상) — `backend/.env.example`을 `backend/.env`로 복사해 `GEMINI_API_KEYS=키1,키2`를 채운다
 - ffmpeg 설치
 
 ### 1. 프로젝트 클론
@@ -262,8 +261,9 @@ npm run dev
 |------|--------|------|
 | `FASTAPI_HOST` | `0.0.0.0` | 서버 바인드 주소 |
 | `FASTAPI_PORT` | `8000` | 서버 포트 |
-| `GEMINI_MODEL` | `gemini-3.1-flash-lite` | 기본 LLM 제공자 모델명 (사용자 키 입력 시) |
-| `OLLAMA_MODEL` | `qwen3:4b` | 폴백 LLM(Ollama) 모델명 |
+| `GEMINI_API_KEYS` | (`.env`) | Gemini 키 풀, 쉼표 구분 |
+| `GEMINI_MODEL` | `gemini-3.1-flash-lite` | LLM 모델명 (`.env`로 변경 가능) |
+| `GEMINI_TIMEOUT_S` / `GEMINI_KEY_COOLDOWN_S` | `30` / `60` | 키 1회 시도 타임아웃 / 429 키 쿨다운(초) |
 | `LLM_TEMPERATURE` | `0.7` | 응답 창의성 (0~1) |
 | `DIST_DIR` | `frontend/dist` | FastAPI가 서빙할 React 빌드 산출물 경로 |
 | `TTS_MODEL` | `xtts_v2` | Coqui TTS 모델 |

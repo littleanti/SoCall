@@ -3,6 +3,22 @@
 > 작성 규칙은 루트 [`CLAUDE.md`](../CLAUDE.md) GR-1을 따른다. 최신 항목이 맨 위, `Dn`은 이 파일 안에서만 통용되는 일련번호다.
 > 헤더: 미푸시 `## [Unreleased] — <작업일> · Dn. 제목` → 푸시 `## [<푸시일>] — Dn. 제목` (작업일이 푸시일과 다르면 `— <작업일> ·`를 남긴다).
 
+## [Unreleased] — 2026-12-05 · D22. LLM을 Gemini 단일로 — 서버 `.env` 키 풀 + timeout/한도 시 로테이션 [feat]
+- 상태: 완료
+- 배경: 사용자 결정(2026-12-05) — "그냥 gemini만 쓰자. api 키 여러개 줄테니까, timeout이나 limit 발생하면 로테이션해줘." 키 4개를 받아 모두 `gemini-3.1-flash-lite`에서 200 응답을 확인했다. intelian 엔드포인트(OpenAI 호환)는 키가 거부돼(`Invalid API key`) 쓰지 않기로 했다.
+- 범위: (1) Ollama 폴백과 사용자 키 입력(BYOK)을 제거하고, 서버가 `backend/.env`의 `GEMINI_API_KEYS`(gitignore) 키 풀로 Gemini를 호출한다. (2) 429·타임아웃·5xx·망 오류면 다음 키로 넘기고 그 키에 쿨다운을 건다. 인증 오류 키는 비활성화한다. (3) LangChain을 걷어내고 Gemini REST를 `requests`로 직접 호출한다 — 상태 코드를 정확히 분류해야 로테이션 판단이 서고, 핀 고정 스택에 걸리는 의존성(`langchain-core` 등)이 줄며, history의 `{}` 템플릿 오해석(TRD §4 알려진 한계)이 사라진다. (4) 현재 사용자 메시지가 프롬프트에 두 번 들어가던 결함을 같이 고친다(generate_response 계약을 다시 쓰므로).
+- 문서 검토(4종):
+  - PRD — 변경 예정: G1/G2, FR-4·6·7·8·20·22·23, DR-1~4, NFR-4~6, A1~A3, R1·R2·R4·R8·R9, 결정 표.
+  - TRD — 변경 예정: §1 다이어그램, §2, §3.1 구성값, §3.2~3.4 계약, §4 키 풀 로테이션, §5(키 입력 제거), §8, §9.
+  - PLAN — 변경 예정: M9 항목 추가.
+  - LOG — 변경 예정: 본 항목.
+- 변경 파일(예정): `backend/llm.py`(신규), `backend/config.py`, `backend/pipeline.py`, `backend/session_manager.py`, `backend/server.py`, `backend/requirements.txt`, `backend/.env.example`(신규), `backend/.env`(신규·gitignore), `backend/tests/test_llm.py`(신규), `frontend/src/routes/SetupPage.tsx`, `frontend/src/routes/CallPage.tsx`, `frontend/src/lib/api.ts`, `frontend/src/lib/ws.ts`, `frontend/src/App.tsx`, `frontend/src/components/KeyInput.tsx`·`lib/keyStore.ts`·`lib/config.ts`(삭제), `README.md`, `AGENTS.md`, `docs/RUNBOOK.md` §5a
+- 검증(예정): 키 풀 단위 테스트(unittest, HTTP 목) + 실제 키로 live 스모크(통화 응답·페르소나 분석 JSON) + `py_compile` + `npm run build`.
+- ② 재검토 정정: (a) 키는 URL 쿼리(`?key=`)가 아니라 `x-goog-api-key` 헤더로만 보낸다 — `requests` 예외 메시지에 URL이 찍혀 키가 로그·`job.error`로 새는 경로를 막는다. 로그는 키 순번(`#n`)만. (b) 엣지케이스 추가: 키 미설정이면 기동 시 경고 + 호출 시 설정 안내 오류, 모든 키 소진이면 "잠시 후 다시" 오류(페르소나 분석은 기존대로 정적 폴백), 키 풀은 GPU 워커와 요청 스레드에서 동시에 쓰이므로 락으로 보호. (c) Ollama 제거로 "완전 로컬" 선택지(DR-2)가 사라진다 — SetupPage에 전송 고지를 필수로 둔다.
+- 변경 파일(실제): 예정대로 + `docs/RUNBOOK.md`(사전 준비·§5a), `docs/PRD.md`·`docs/TRD.md`(§4 전면 교체). `backend/.env`는 받은 키 4개로 생성(gitignore 확인, 키 값은 어떤 문서·로그에도 남기지 않음). 예정과 달라진 점: `jinja2` 잔존 의존성은 D11 이후 미사용이지만 범위 밖이라 D23에서 정리한다.
+- 결과: `llm.py`(GeminiKeyPool·GeminiClient·classify_http_error·extract_text·build_contents), `config.py`(dotenv, `GEMINI_API_KEYS`·`GEMINI_TIMEOUT_S`·`GEMINI_KEY_COOLDOWN_S`), `pipeline.generate_response(persona, history) -> str`(메시지 중복 결함 수정)·`analyze_persona` JSON 모드, Session/Job/응답에서 `api_key`·`llm_provider`·`persona_provider` 제거, requirements에서 LangChain 4종 제거. 프론트는 `KeyInput.tsx`·`keyStore.ts`·`lib/config.ts` 삭제, provider 뱃지 제거, SetupPage 전송 고지(FR-23) 추가.
+- 검증: 단위 테스트 `python -m unittest discover -s backend/tests` **12건 통과**(로테이션·쿨다운·retryDelay·인증 비활성·즉시 중단·안전 차단·파싱). live 스모크 **통과** — 실제 키로 `analyze_persona`(sample_chat, 4.2s, 11개 필드 JSON) + `generate_response`(1.1s, 페르소나 말투 응답). `py_compile` 5개 모듈 통과, `npm run build`(tsc 0 + vite) 통과. 브라우저 E2E는 D24·D25 검증에서 함께 수행 예정.
+
 ## [Unreleased] — 2026-12-05 · D21. 문서 체계 재구성 — CLAUDE.md GR 도입, LOG 신설·소급, PRD/TRD/PLAN 현재 상태화 [docs]
 - 상태: 완료
 - 배경: 사용자 요청(2026-12-05) — "현재 폴더의 CLAUDE.md 보고 기존 커밋들 기준으로 docs 부터 재구성". `docs/`의 PRD/TRD/PLAN은 2026-06-08 "리팩토링 착수 전 계획서" 형식이라 `[x]`/`[ ]` 표기와 "이번 리팩토링에서" 서술이 현재 코드와 섞여 있고, CLAUDE.md가 요구하는 `LOG.md`가 없다.

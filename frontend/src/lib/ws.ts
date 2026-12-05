@@ -6,7 +6,7 @@
 // - idempotent: connect() 핸들이 살아있는 동안에는 소켓/인터벌이 1개만 유지된다.
 //   → React 18 StrictMode 이중 마운트나 connect 중복 호출에도 소켓/keepalive 누수 없음.
 
-/** server.py 가 WS 로 푸시하는 작업 완료 메시지. (Phase 4부터 done 시 llm_provider 포함) */
+/** server.py 가 WS 로 푸시하는 작업 완료 메시지. */
 export interface JobCompleteMessage {
   type: 'job_complete';
   job_id: string;
@@ -14,7 +14,6 @@ export interface JobCompleteMessage {
   video_url?: string;
   audio_url?: string;
   response_text?: string;
-  llm_provider?: string;
   error?: string;
 }
 

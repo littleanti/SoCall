@@ -2,7 +2,7 @@
 
 > 작성일: 2026-06-09 · Phase 0~5 정적 검증(빌드/컴파일/키 비유출/통합) 완료 후, **실제 실행 검증(5a/5b/5c)** 을 위한 수동 절차.
 >
-> 정적 검증 상태: ✅ frontend `npm run build`(tsc 0 + vite) green · ✅ backend `py_compile` OK · ✅ Gemini 키 비유출(no-leak) · ✅ REST/WS 프론트↔백엔드 계약 일관. 아래 항목은 GPU + Ollama + 실제 Gemini 키 + 브라우저가 필요해 코드만으로는 검증 불가하다.
+> 정적 검증 상태: ✅ frontend `npm run build`(tsc 0 + vite) green · ✅ backend `py_compile` OK · ✅ 키 비유출(no-leak) · ✅ REST/WS 프론트↔백엔드 계약 일관. 아래 항목은 GPU + Ollama + 실제 Gemini 키 + 브라우저가 필요해 코드만으로는 검증 불가하다.
 
 ## 사전 준비
 
@@ -14,12 +14,8 @@
    ```
    .venv/Scripts/python.exe -m pip install -r backend/requirements.txt
    ```
-   → `langchain-google-genai==4.2.4`, `langchain-core==1.4.1` 핀이 그대로 설치되는지 확인.
-3. **Ollama(폴백 LLM)**:
-   ```
-   ollama pull qwen3:4b      # config.py OLLAMA_MODEL
-   ollama list               # 설치 확인, 서버 기동 확인
-   ```
+   → LangChain 계열 없이 `requests`·`python-dotenv`가 설치되는지 확인(D22).
+3. **Gemini 키**: `backend/.env.example`을 `backend/.env`로 복사하고 `GEMINI_API_KEYS=키1,키2,…`를 채운다(gitignore 대상).
 4. **SadTalker / TTS**: SadTalker clone + checkpoints, Coqui TTS 설치(기존 요구사항).
 
 ## 빌드 & 기동
@@ -36,16 +32,16 @@
 7. 브라우저로 `http://localhost:8000` 접속 → SetupPage에서 사진/목소리 wav/대화내역 업로드.
    - (개발 모드 검증: 별도 터미널 `cd frontend && npm run dev` + Vite 프록시.)
 
-## 5a — LLM 4경로 검증
+## 5a — LLM 경로 검증 (Gemini 키 풀, LOG D22)
 
 | 경로 | 절차 | 기대 |
 |------|------|------|
-| ① 키 정상 | KeyInput에 유효 Gemini 키 → 세션 생성·전송 | 응답 생성, provider 뱃지 `gemini` |
-| ② 키 미입력 | 키 없이 새 세션·전송 | Ollama(qwen3:4b) 응답, 뱃지 `ollama` |
-| ③ 잘못된 키 | 틀린 키 입력·전송 | Gemini auth 실패 → **Ollama 폴백** 응답, 뱃지 `ollama`, **에러/응답/로그 어디에도 키 문자열 없음** |
-| ④ 네트워크 차단 | 유효 키 + Gemini 도메인 차단(방화벽/hosts)·전송 | timeout/network 분류 → **Ollama 폴백** 응답 |
+| ① 정상 | `backend/.env`에 유효 키 → 세션 생성·전송 | 응답 생성, 서버 로그에 `gemini key` 경고 없음 |
+| ② 한 키 실패 | `.env` 맨 앞에 틀린 키를 넣고 재시작 → 전송 | 로그 `gemini key #1 auth → 다음 키로 로테이션`, 응답 정상 |
+| ③ 전부 실패 | `.env` 키를 모두 틀린 값으로 → 전송 | 화면에 "Gemini API 키가 모두 유효하지 않아요" 류 오류, **키 문자열은 화면·로그·응답 어디에도 없음** |
+| ④ 한도 초과 | 짧은 간격으로 연속 전송(429 유도) | 로그 `rate_limit → 다음 키`, 응답 지속 |
 
-> 참고: 분류기(`_classify_llm_error`)는 폴백 게이팅에 쓰이지 않고 **모든 Gemini 실패가 Ollama로 폴백**되므로, 4경로 모두 응답이 끊기지 않아야 한다(① 제외 ②③④는 ollama).
+> 자동 확인: `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — HTTP 목으로 ②~④ 로테이션·쿨다운·비활성·즉시 중단을 검사한다.
 
 ## 5b — 모바일 자동재생 / 오디오
 
@@ -57,11 +53,11 @@
 
 9. 주소창에 `/call/:sessionId` 직접 입력 + F5 새로고침 → index.html 정상 서빙 + 세션 복구(이력 표시).
 10. DevTools 네트워크(WS) 탭에서 `/ws/{sid}` 연결이 **1개만** 유지되는지(StrictMode 이중 마운트·재연결에도 소켓/keepalive ping 미누적 — `ws.ts` idempotent `open()`).
-    - 응답 완료 시 WS `job_complete` 페이로드에 `llm_provider`만 있고 **키는 없는지** 확인.
+    - 응답 완료 시 WS `job_complete` 페이로드에 키·프롬프트가 없는지 확인.
 
 ## 회귀 가드 (저위험, 권고)
 
-11. 향후 예외 로깅 추가 시 `traceback.format_exc()` / `str(e.__cause__)` 사용 금지 — `build_gemini_llm`이 `raise ... from e`로 원본 예외를 체인하므로 langchain 내부 예외에 키가 담길 수 있음. 현재 코드엔 해당 경로 없음.
+11. 예외 로깅을 추가할 때 `requests` 예외·응답 본문을 그대로 남기지 않는다 — 키는 헤더로만 보내므로 URL에는 없지만, 로그는 `llm.py`처럼 키 순번(`#n`)과 분류만 남긴다.
 
 ---
 

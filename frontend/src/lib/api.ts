@@ -7,7 +7,6 @@ export interface JobStatus {
   video_url?: string;
   audio_url?: string;
   response_text?: string;
-  llm_provider?: 'gemini' | 'ollama' | string;
   error?: string;
 }
 
@@ -41,11 +40,10 @@ async function jsonOrThrow<T>(resp: Response): Promise<T> {
 export interface CreateSessionResult {
   session_id: string;
   persona_analyzed?: boolean;
-  persona_provider?: 'gemini' | 'ollama' | null;
 }
 
 /**
- * 세션 생성: photo, audio, chat_history, name, my_name, api_key 를 multipart 로 POST.
+ * 세션 생성: photo, audio, chat_history, name, my_name 을 multipart 로 POST.
  * 주의: Content-Type 을 수동 지정하지 않는다(브라우저가 multipart boundary 를 설정).
  */
 export async function createSession(form: FormData): Promise<CreateSessionResult> {

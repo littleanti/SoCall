@@ -19,7 +19,7 @@
 | M6 | 음성 대화 모드 | `[~]` 코드 완료 (2026-06-12) / live 대기 | D16, D19, D20 |
 | M7 | 페르소나 분석 | ✅ 완료 (2026-06-09) | D15 |
 | M8 | 문서 체계 재구성 | ✅ 완료 (2026-12-05) | D21 |
-| M9 | Gemini 단일 + 서버 키 풀 로테이션 | 예정 | D22 |
+| M9 | Gemini 단일 + 서버 키 풀 로테이션 | ✅ 완료 (2026-12-05) | D22 |
 | M10 | 코드 리팩토링 + 결함 수정 | 예정 | D23 |
 | M11 | UX 개선 | 예정 | D24 |
 | M12 | 영상/음성 알고리즘 개선 | 예정 | D25 |
@@ -69,8 +69,13 @@
 - [x] CLAUDE.md GR 도입(신규 추적), `LOG.md` 신설 + D1~D20 소급 (D21)
 - [x] PRD/TRD 현재 상태화(ID·절 번호 보존), PLAN 마일스톤 재편, AGENTS 문서 인덱스 (D21)
 
-## M9 — Gemini 단일 + 서버 키 풀 로테이션 (예정 — LOG D22)
+## M9 — Gemini 단일 + 서버 키 풀 로테이션 ✅ 완료 (2026-12-05)
 > 사용자 결정(2026-12-05): "그냥 gemini만 쓰자. api 키 여러개 줄테니까, timeout이나 limit 발생하면 로테이션해줘."
+- [x] 9a `backend/llm.py` — Gemini REST 클라이언트 + `GeminiKeyPool`(429/timeout/5xx/망 → 다음 키 + 쿨다운, 인증 오류 → 비활성)
+- [x] 9b `config.py` — `backend/.env`(dotenv) `GEMINI_API_KEYS`·`GEMINI_MODEL`·`GEMINI_TIMEOUT_S`·`GEMINI_KEY_COOLDOWN_S`, Ollama 구성 제거, `.env.example`
+- [x] 9c `pipeline`/`session_manager`/`server` — Ollama·BYOK·provider 제거, 메시지 중복 결함 수정, LangChain 의존성 제거
+- [x] 9d 프론트 — KeyInput·keyStore·provider 뱃지 제거, Gemini 전송 고지
+- [x] 9e 검증 — 키 풀 단위 테스트 12건 + live 스모크(분석 4.2s·응답 1.1s)
 
 ## M10 — 코드 리팩토링 + 결함 수정 (예정 — LOG D23)
 
@@ -83,5 +88,5 @@
 - A6 빌드/서빙 → M4·M5 정적 · A7 키 비유출 → M5 감사 · A8 음성 루프 → §6 · A9 분석 폴백 → M7
 
 ## 안전장치
-- 구성값·모델명은 `backend/config.py` 단일 출처, LLM 호출은 `pipeline.generate_response` 한 곳.
+- 구성값·모델명은 `backend/config.py` 단일 출처(비밀은 `backend/.env`), LLM 호출은 `llm.GeminiClient` 한 곳.
 - 커밋·푸시는 CLAUDE.md GR-1 ⑥ — 푸시 시 LOG 헤더를 `[푸시일]`로 확정.

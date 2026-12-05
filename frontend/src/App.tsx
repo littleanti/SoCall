@@ -3,7 +3,7 @@ import SetupPage from '@/routes/SetupPage';
 import CallPage from '@/routes/CallPage';
 
 // 앱 셸: sticky 헤더 + 2화면 선형 라우팅.
-// persora 와 달리: 하단 4탭 네비 미채택, API 키 OnboardingModal 게이트 미채택(키는 선택 입력).
+// persora 와 달리: 하단 4탭 네비·API 키 게이트 미채택(LLM 키는 서버 .env 키 풀이 관리 — LOG D22).
 export default function App() {
   return (
     <div className="min-h-dvh flex flex-col bg-slate-50 text-slate-900">
@@ -12,8 +12,6 @@ export default function App() {
           <img src="/logo.svg" alt="" className="h-8 w-8 flex-shrink-0" />
           <span className="font-semibold tracking-tight text-slate-900 truncate">SoCall</span>
         </div>
-        {/* LLM 모드/상태 슬롯 (Phase 3 에서 세션의 Gemini/로컬 모드 인디케이터로 채움) */}
-        <div className="flex items-center gap-3 flex-shrink-0 text-xs text-slate-400" id="llm-status-slot" />
       </header>
 
       <main className="flex-1">

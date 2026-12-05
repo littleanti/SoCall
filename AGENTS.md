@@ -5,7 +5,7 @@
 ## Purpose
 SoCall (Social Call) is an **AI video-call companion service for social welfare** — it helps elderly users who miss a deceased family member or friend by recreating that person's face, voice, and speaking style for a video-call-style conversation. A user uploads a photo, a voice sample, and chat history; the app builds a persona, generates spoken responses with a cloned voice, and animates the photo into a talking-head video.
 
-The backend is a **FastAPI** server orchestrating a three-stage AI pipeline (LLM → TTS → talking-head video). The LLM stage is a **server-side hybrid**: Gemini by default (`langchain-google-genai`, user-supplied API key entered at the start screen) with an automatic **Ollama (`qwen3:4b`) fallback** when no key is given or Gemini fails. The frontend is a mobile-first dark-themed **React 18 + TypeScript + Vite + Tailwind SPA** (`frontend/`); FastAPI serves its build output (`frontend/dist/`) and falls back to `index.html` for SPA deep-links. Real-time job completion uses WebSocket (with polling fallback).
+The backend is a **FastAPI** server orchestrating a three-stage AI pipeline (LLM → TTS → talking-head video). The LLM stage is **Google Gemini only** (`gemini-3.1-flash-lite`, REST via `requests` in `backend/llm.py`): the server holds a key pool in `backend/.env` (`GEMINI_API_KEYS`, gitignored) and rotates to the next key on 429 / timeout / 5xx (LOG D22). There is no user key input and no Ollama fallback. The frontend is a mobile-first dark-themed **React 18 + TypeScript + Vite + Tailwind SPA** (`frontend/`); FastAPI serves its build output (`frontend/dist/`) and falls back to `index.html` for SPA deep-links. Real-time job completion uses WebSocket (with polling fallback).
 
 ## Key Files
 | File | Description |
@@ -44,7 +44,7 @@ The backend is a **FastAPI** server orchestrating a three-stage AI pipeline (LLM
 - No automated test suite exists. Verify changes by running the full app and exercising the flow end-to-end.
 - **Frontend gate**: `cd frontend && npm run build` must pass (`tsc --noEmit` + `vite build`) and produce `frontend/dist/index.html` + `frontend/dist/assets/` before serving.
 - **Backend static check**: `python -m py_compile backend/*.py` should pass.
-- Prerequisites: Node.js (frontend build), CUDA GPU, `ollama serve` with the fallback model pulled (`qwen3:4b`), an optional Gemini API key (entered at the start screen), ffmpeg, SadTalker cloned with checkpoints, and Coqui `TTS` installed.
+- Prerequisites: Node.js (frontend build), CUDA GPU, `backend/.env` with `GEMINI_API_KEYS` (copy `backend/.env.example`), ffmpeg, SadTalker cloned with checkpoints, and Coqui `TTS` installed.
 - Use files in `assets/` as test inputs for the upload form.
 - The pipeline degrades gracefully when optional deps are missing (`TTS`/SadTalker import guards) — a code change that imports them unconditionally will break that fallback.
 
@@ -58,7 +58,7 @@ The backend is a **FastAPI** server orchestrating a three-stage AI pipeline (LLM
 ### External
 - **FastAPI + Uvicorn** — web server and ASGI runtime (also serves the React `dist/`)
 - **React 18 + TypeScript + Vite + Tailwind** — frontend SPA (`frontend/`, Node toolchain, built separately from the Python venv)
-- **LangChain** — LLM access. `langchain-google-genai` (Gemini, default) + `langchain-ollama` (`qwen3:4b`, fallback)
+- **Gemini REST** — LLM access via `requests` (`backend/llm.py`, key pool rotation). No LangChain.
 - **Coqui TTS (`xtts_v2`)** — multilingual voice cloning (installed separately)
 - **SadTalker** — photo + audio → talking-head video (cloned separately)
 - **PyTorch / torchaudio (CUDA 12.8+, 2.11+)** — model runtime; pipeline applies compatibility patches

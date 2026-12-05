@@ -56,7 +56,6 @@ export default function CallPage() {
 
   // ── 렌더에 반영되는 상태 ──
   const [status, setStatus] = useState('연결 중...');
-  const [provider, setProvider] = useState<string | null>(null); // FR-22: 마지막 응답 제공자
   const [loading, setLoading] = useState(false); // 로딩 오버레이(WAITING)
   const [sending, setSending] = useState(false); // 전송 버튼 비활성(작업 진행 중)
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -222,11 +221,10 @@ export default function CallPage() {
   // 응답 영상 재생 (call.js playResponse 이식)
   // ──────────────────────────────────────────────
   const playResponse = useCallback(
-    (videoUrl: string, audioUrl: string, responseText: string, llmProvider?: string) => {
+    (videoUrl: string, audioUrl: string, responseText: string) => {
       const responseVideo = responseRef.current;
       setLoading(false);
       setStatus('말하는 중...');
-      if (llmProvider) setProvider(llmProvider); // FR-22
 
       appendMessage('assistant', responseText);
 
@@ -295,7 +293,6 @@ export default function CallPage() {
               data.video_url ?? '',
               data.audio_url ?? '',
               data.response_text ?? '',
-              data.llm_provider,
             );
             return;
           }
@@ -322,7 +319,6 @@ export default function CallPage() {
           msg.video_url ?? '',
           msg.audio_url ?? '',
           msg.response_text ?? '',
-          msg.llm_provider,
         );
       } else {
         handleJobError(msg.error);
@@ -787,22 +783,10 @@ export default function CallPage() {
         )}
       </div>
 
-      {/* 상태 바 + LLM 모드 (FR-22) */}
+      {/* 상태 바 */}
       <div className="flex items-center gap-2 px-4 py-2 bg-white border-t border-slate-200 text-sm text-slate-600">
         <span className="w-2 h-2 rounded-full bg-emerald-400 flex-shrink-0" />
         <span className="truncate">{status}</span>
-        {provider && (
-          <span
-            className={`ml-auto flex-shrink-0 text-xs px-2 py-0.5 rounded-full ${
-              provider === 'ollama'
-                ? 'bg-amber-100 text-amber-700'
-                : 'bg-indigo-100 text-indigo-700'
-            }`}
-            title={`LLM 제공자: ${provider}`}
-          >
-            {provider === 'ollama' ? '로컬 모드로 응답' : `${provider}`}
-          </span>
-        )}
       </div>
 
       {/* 대화 기록 */}
