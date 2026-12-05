@@ -46,12 +46,6 @@ async function jsonOrThrow<T>(resp: Response): Promise<T> {
   return data as T;
 }
 
-/** /api/session 응답 — 바로 돌아오고 준비는 백그라운드(LOG D24). */
-export interface CreateSessionResult {
-  session_id: string;
-  state: SessionState['state'];
-}
-
 /** GET /api/session/{sid} · WS session_state — 페르소나 내용·대화 원문은 미포함(DR-6/7). */
 export interface SessionState {
   state: 'preparing' | 'ready' | 'error';
@@ -59,6 +53,7 @@ export interface SessionState {
   persona_analyzed: boolean;
   idle_done: number;
   idle_total: number;
+  contact_name?: string;
   error?: string;
 }
 
@@ -67,17 +62,73 @@ export async function getSession(sessionId: string): Promise<SessionState> {
   return jsonOrThrow<SessionState>(resp);
 }
 
+// ── 게스트 계정 · 연락처 (TRD §13.3, LOG D26) — 게스트는 httpOnly 쿠키라 fetch 가 알아서 싣는다(same-origin) ──
+
+export interface GuestInfo {
+  created_at: number;
+  contact_count: number;
+}
+
+/** 연락처 — 분석 필드·프롬프트는 서버가 싣지 않는다. 시각은 epoch 초. */
+export interface Contact {
+  id: string;
+  name: string;
+  my_name: string;
+  state: 'preparing' | 'ready' | 'error';
+  persona_done: boolean;
+  persona_analyzed: boolean;
+  idle_done: number;
+  idle_total: number;
+  error?: string;
+  created_at: number;
+  last_called_at: number | null;
+  call_count: number;
+}
+
+/** 401 이면 게스트 없음 — ApiError.status 로 구분한다. */
+export async function getGuest(): Promise<GuestInfo> {
+  return jsonOrThrow<GuestInfo>(await fetch('/api/guest'));
+}
+
+export async function createGuest(): Promise<GuestInfo> {
+  const data = await jsonOrThrow<{ guest: GuestInfo }>(await fetch('/api/guest', { method: 'POST' }));
+  return data.guest;
+}
+
+/** 모든 데이터(연락처·통화) 삭제 + 쿠키 제거. */
+export async function deleteGuest(): Promise<void> {
+  await jsonOrThrow<unknown>(await fetch('/api/guest', { method: 'DELETE' }));
+}
+
+export async function listContacts(): Promise<Contact[]> {
+  const data = await jsonOrThrow<{ contacts: Contact[] }>(await fetch('/api/contacts'));
+  return data.contacts;
+}
+
+export async function getContact(contactId: string): Promise<Contact> {
+  const data = await jsonOrThrow<{ contact: Contact }>(await fetch(`/api/contacts/${contactId}`));
+  return data.contact;
+}
+
 /**
- * 세션 생성: photo, audio, chat_history, name, my_name 을 multipart 로 POST.
+ * 연락처 만들기: photo, audio, chat_history(선택), name, my_name(선택)을 multipart 로 POST.
  * 주의: Content-Type 을 수동 지정하지 않는다(브라우저가 multipart boundary 를 설정).
  */
-export async function createSession(form: FormData): Promise<CreateSessionResult> {
-  const resp = await fetch('/api/session', {
-    method: 'POST',
-    body: form,
-  });
-  return jsonOrThrow<CreateSessionResult>(resp);
+export async function createContact(form: FormData): Promise<Contact> {
+  const data = await jsonOrThrow<{ contact: Contact }>(await fetch('/api/contacts', { method: 'POST', body: form }));
+  return data.contact;
 }
+
+export async function deleteContact(contactId: string): Promise<void> {
+  await jsonOrThrow<unknown>(await fetch(`/api/contacts/${contactId}`, { method: 'DELETE' }));
+}
+
+/** 연락처에 건다 → 통화 세션. 준비된 연락처면 state='ready' 로 바로 돌아온다. */
+export async function callContact(contactId: string): Promise<{ session_id: string; state: SessionState['state'] }> {
+  return jsonOrThrow(await fetch(`/api/contacts/${contactId}/call`, { method: 'POST' }));
+}
+
+export const contactPhotoUrl = (contactId: string) => `/api/contacts/${contactId}/photo`;
 
 /** 사용자 메시지 제출 → 백그라운드 파이프라인 시작 (Phase 3 에서 사용). */
 export async function sendMessage(sessionId: string, text: string): Promise<{ job_id: string }> {

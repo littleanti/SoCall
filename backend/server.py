@@ -11,6 +11,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
@@ -21,12 +22,16 @@ from starlette.requests import Request
 
 from config import (
     FASTAPI_HOST, FASTAPI_PORT,
-    SESSION_DIR, DIST_DIR,
+    DIST_DIR,
     SESSION_TTL_S, SESSION_CLEANUP_INTERVAL_S,
     MAX_PHOTO_BYTES, MAX_AUDIO_BYTES, MAX_MESSAGE_CHARS,
+    GUEST_COOKIE, GUEST_TTL_S, MAX_CONTACTS_PER_GUEST, MAX_NAME_CHARS,
     WARMUP_ON_START,
 )
-from session_manager import Job, Session, SessionManager, SessionNotReady
+from guest_store import Guest
+from session_manager import (
+    ContactLimitError, ContactNotFound, GuestNotFound, Job, Session, SessionManager, SessionNotReady,
+)
 from media import MediaInputError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -48,7 +53,10 @@ WS_CLOSE_NOT_FOUND = 4404  # 세션 없음 — 클라이언트는 재연결하�
 MEDIA_TYPES = {"mp4": "video/mp4", "wav": "audio/wav", "jpg": "image/jpeg"}
 _MB = 1024 * 1024
 # multipart 전체 상한(파일 둘 + 대화 내역·폼 여유). Content-Length 로 본문을 읽기 전에 거른다.
-MAX_SESSION_BODY = MAX_PHOTO_BYTES + MAX_AUDIO_BYTES + 2 * _MB
+MAX_UPLOAD_BODY = MAX_PHOTO_BYTES + MAX_AUDIO_BYTES + 2 * _MB
+UPLOAD_PATHS = {"/api/contacts"}   # 본문 상한을 거는 업로드 경로 (LOG D26: /api/session → /api/contacts)
+_NO_GUEST = "게스트 계정이 없어요. 처음 화면에서 다시 시작해 주세요."
+_NO_CONTACT = "연락처를 찾을 수 없어요."
 
 
 def _error(message: str, status: int) -> JSONResponse:
@@ -123,6 +131,17 @@ async def _broadcast(session_id: str, msg: dict) -> None:
                 _drop_ws(session_id, ws)
 
 
+async def _close_sockets(session_ids) -> None:
+    """지운 세션의 소켓을 4404 로 닫는다 — 클라이언트는 재연결을 멈추고 "통화가 끝났어요"로 간다."""
+    for sid in session_ids:
+        _send_locks.pop(sid, None)
+        for ws in list(_ws_connections.pop(sid, ())):
+            try:
+                await ws.close(code=WS_CLOSE_NOT_FOUND)
+            except Exception:
+                pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _loop
@@ -137,18 +156,15 @@ async def lifespan(app: FastAPI):
             await asyncio.sleep(SESSION_CLEANUP_INTERVAL_S)
             try:
                 expired = await run_in_threadpool(manager.cleanup_expired, SESSION_TTL_S)
+                gone = await run_in_threadpool(manager.cleanup_guests, GUEST_TTL_S)
             except Exception:
                 logger.exception("session cleanup failed")
                 continue
-            for sid in expired:
-                _send_locks.pop(sid, None)
-                for ws in list(_ws_connections.pop(sid, ())):
-                    try:
-                        await ws.close(code=WS_CLOSE_NOT_FOUND)
-                    except Exception:
-                        pass
+            await _close_sockets(expired)
             if expired:
                 logger.info("expired sessions removed: %d", len(expired))
+            if gone:
+                logger.info("expired guests removed: %d", len(gone))
 
     task = asyncio.create_task(cleanup_loop())
     try:
@@ -163,8 +179,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="SoCall", lifespan=lifespan)
 
 
-class _SessionBodyLimit:
-    """POST /api/session 본문이 상한을 넘으면 413 (순수 ASGI).
+class _UploadBodyLimit:
+    """업로드(POST /api/contacts) 본문이 상한을 넘으면 413 (순수 ASGI).
 
     - Content-Length 가 있으면 본문을 읽기 전에 바로 거른다.
     - 없으면(청크 전송) 받는 바이트를 세다가 넘는 순간 읽기를 끊고(disconnect 로 위장) 앱의 응답을
@@ -182,11 +198,11 @@ class _SessionBodyLimit:
         )
 
     async def __call__(self, scope, receive, send):
-        if not (scope["type"] == "http" and scope["method"] == "POST" and scope["path"] == "/api/session"):
+        if not (scope["type"] == "http" and scope["method"] == "POST" and scope["path"] in UPLOAD_PATHS):
             await self.app(scope, receive, send)
             return
         length = dict(scope.get("headers") or []).get(b"content-length", b"")
-        if length.isdigit() and int(length) > MAX_SESSION_BODY:
+        if length.isdigit() and int(length) > MAX_UPLOAD_BODY:
             await self._too_large()(scope, receive, send)
             return
 
@@ -201,7 +217,7 @@ class _SessionBodyLimit:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > MAX_SESSION_BODY:
+                if received > MAX_UPLOAD_BODY:
                     exceeded = True
                     return {"type": "http.disconnect"}
             return message
@@ -222,7 +238,47 @@ class _SessionBodyLimit:
             await self._too_large()(scope, receive, send)
 
 
-app.add_middleware(_SessionBodyLimit)
+app.add_middleware(_UploadBodyLimit)
+
+_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+class _SameOriginWrites:
+    """다른 사이트가 보낸 쓰기 요청(/api 의 POST·DELETE 등)을 본문을 읽기 전에 403 으로 막는다 (순수 ASGI, 리뷰 D26).
+
+    SameSite=Lax 쿠키는 교차 사이트 POST 에 실리지 않지만, 그 응답의 Set-Cookie 는 저장된다(최상위 이동).
+    그래서 다른 사이트의 자동 제출 폼이 POST /api/guest 로 사용자의 게스트 쿠키를 새 게스트로 덮어써
+    연락처를 잃게 할 수 있었다. 브라우저가 붙이는 Sec-Fetch-Site(없으면 Origin)로 같은 출처만 받는다.
+    둘 다 없으면(curl·테스트 클라이언트·아주 오래된 브라우저) 통과 — 브라우저가 보내는 교차 사이트 요청에는 둘 중 하나가 붙는다.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    def allowed(headers: dict) -> bool:
+        site = headers.get(b"sec-fetch-site")
+        if site is not None:
+            return site in (b"same-origin", b"none")
+        origin = headers.get(b"origin")
+        if origin is None:
+            return True
+        host = headers.get(b"host", b"").decode("latin-1")
+        try:
+            netloc = urlsplit(origin.decode("latin-1")).netloc   # "null"(샌드박스·file) → "" → 거부
+        except ValueError:
+            return False
+        return bool(host) and netloc == host
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] == "http" and scope["method"] in _UNSAFE_METHODS and scope["path"].startswith("/api/")
+                and not self.allowed(dict(scope.get("headers") or []))):
+            await _error("다른 사이트에서 보낸 요청은 받을 수 없어요.", 403)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_SameOriginWrites)   # 나중에 더한 것이 바깥 — 크기 검사보다 먼저 거른다
 
 
 # ──────────────────────────────────────────────
@@ -251,48 +307,179 @@ async def _read_upload(upload: UploadFile, limit: int, label: str) -> bytes:
     return bytes(buf)
 
 
-@app.post("/api/session")
-async def create_session(
+# ── 게스트 계정 (LOG D26) ──
+
+def _guest(cookies) -> Guest | None:
+    return manager.store.get_guest(cookies.get(GUEST_COOKIE, ""))
+
+
+def _owner(cookies) -> str:
+    """세션 소유 확인용 게스트 id — 쿠키가 없거나 틀리면 "" (어떤 세션과도 맞지 않는다)."""
+    guest = _guest(cookies)
+    return guest.id if guest else ""
+
+
+def _set_guest_cookie(response: JSONResponse, request: Request, gid: str) -> None:
+    # httpOnly — 스크립트가 읽지 못한다. SameSite=Lax — 다른 사이트의 POST·DELETE 에는 실리지 않는다(CSRF).
+    response.set_cookie(GUEST_COOKIE, gid, max_age=int(GUEST_TTL_S), httponly=True, samesite="lax",
+                        secure=request.url.scheme == "https", path="/")
+
+
+def _guest_info(guest: Guest) -> dict:
+    return {"created_at": guest.created_at, "contact_count": len(manager.store.list_contacts(guest.id))}
+
+
+@app.post("/api/guest")
+async def create_guest(request: Request):
+    """게스트 계정을 만든다. 이미 유효한 쿠키가 있으면 그 게스트를 그대로 쓴다(두 번 눌러도 하나)."""
+    guest = _guest(request.cookies)
+    if guest is None:
+        guest = await run_in_threadpool(manager.store.create_guest)
+    else:
+        manager.store.touch_guest(guest)
+    resp = JSONResponse({"guest": _guest_info(guest)})
+    _set_guest_cookie(resp, request, guest.id)
+    return resp
+
+
+@app.get("/api/guest")
+async def get_guest(request: Request):
+    guest = _guest(request.cookies)
+    if guest is None:
+        return _error(_NO_GUEST, 401)
+    manager.store.touch_guest(guest)
+    resp = JSONResponse(_guest_info(guest))
+    _set_guest_cookie(resp, request, guest.id)   # 쓸 때마다 30일 연장
+    return resp
+
+
+@app.delete("/api/guest")
+async def delete_guest(request: Request):
+    """모든 데이터(연락처·통화)를 지우고 쿠키를 없앤다."""
+    guest = _guest(request.cookies)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(GUEST_COOKIE, path="/")
+    if guest is not None:
+        sids = await run_in_threadpool(manager.delete_guest, guest.id)
+        await _close_sockets(sids)
+    return resp
+
+
+# ── 연락처 (LOG D26) ──
+
+@app.get("/api/contacts")
+async def list_contacts(request: Request):
+    guest = _guest(request.cookies)
+    if guest is None:
+        return _error(_NO_GUEST, 401)
+    manager.store.touch_guest(guest)
+    return JSONResponse({"contacts": manager.contacts_public(guest.id)})
+
+
+@app.post("/api/contacts")
+async def create_contact(
+    request: Request,
     photo: UploadFile = File(...),
     audio: UploadFile = File(...),
-    chat_history: str = Form(...),
-    name: str = Form(""),              # 상대방(아바타) 이름 — 빈값이면 분석 생략·정적 폴백(422 회귀 방지)
-    my_name: str = Form(""),           # 나의 이름 — 선택(이중 분석 트리거)
+    chat_history: str = Form(""),      # 선택 — 없으면 이름만 넣은 기본 말투
+    name: str = Form(""),              # 상대방(아바타) 이름 — 필수
+    my_name: str = Form(""),           # 대화 속 나의 이름 — 선택(이중 분석·호칭)
 ):
-    """세션 생성 — 업로드를 검증·저장하고 바로 돌려준다. 분석·idle 준비는 백그라운드(LOG D24).
-
-    준비 상황은 GET /api/session/{sid} 또는 WS session_state 로 본다.
-    """
+    """연락처 만들기 — 업로드를 검증·정규화해 저장하고 바로 돌려준다. 말투·대기 영상 준비는 백그라운드."""
+    guest = _guest(request.cookies)
+    if guest is None:
+        return _error(_NO_GUEST, 401)
+    name, my_name = name.strip(), my_name.strip()
+    if not name:
+        return _error("상대방 이름을 입력해 주세요.", 400)
+    if len(name) > MAX_NAME_CHARS or len(my_name) > MAX_NAME_CHARS:
+        return _error(f"이름은 {MAX_NAME_CHARS}자까지 쓸 수 있어요.", 400)
     try:
         photo_data = await _read_upload(photo, MAX_PHOTO_BYTES, "사진")
         audio_data = await _read_upload(audio, MAX_AUDIO_BYTES, "목소리")
     except _UploadError as e:
         return _error(e.message, e.status)
 
-    # 파일 쓰기(최대 수십 MB)는 스레드에서. 대화 원문·이름은 Session 에만(응답·로그·디스크 미포함, DR-6/7/8).
+    # 파일 쓰기·디코드는 스레드에서. 대화 원문은 준비 작업 인자로만(응답·로그·디스크 미포함, DR-6/7).
     try:
-        session = await run_in_threadpool(
-            manager.create_session, photo_data, audio_data, chat_history,
-            name=name.strip(), my_name=my_name.strip(),
+        contact = await run_in_threadpool(
+            manager.create_contact, guest, photo_data, audio_data, chat_history, name, my_name,
         )
+    except ContactLimitError:
+        return _error(f"연락처는 {MAX_CONTACTS_PER_GUEST}명까지 만들 수 있어요. 안 쓰는 연락처를 지워 주세요.", 409)
     except MediaInputError as e:  # 사진이 아님·목소리 디코드 불가·말소리 3초 미만 (LOG D25)
         return _error(str(e), 400)
+    except GuestNotFound:         # 올리는 동안 "모든 데이터 지우기" — 되살리지 않는다
+        return _error(_NO_GUEST, 401)
+    info = manager.contact_public(guest.id, contact.id)
+    if info is None:              # 응답 직전에 지워짐(같은 경합)
+        return _error(_NO_GUEST, 401)
+    manager.store.touch_guest(guest)
+    return JSONResponse({"contact": info})
+
+
+@app.get("/api/contacts/{contact_id}")
+async def get_contact(contact_id: str, request: Request):
+    guest = _guest(request.cookies)
+    if guest is None:
+        return _error(_NO_GUEST, 401)
+    info = manager.contact_public(guest.id, contact_id)
+    if info is None:
+        return _error(_NO_CONTACT, 404)
+    return JSONResponse({"contact": info})
+
+
+@app.delete("/api/contacts/{contact_id}")
+async def delete_contact(contact_id: str, request: Request):
+    guest = _guest(request.cookies)
+    if guest is None:
+        return _error(_NO_GUEST, 401)
+    sids = await run_in_threadpool(manager.delete_contact, guest.id, contact_id)
+    if sids is None:
+        return _error(_NO_CONTACT, 404)
+    await _close_sockets(sids)
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/contacts/{contact_id}/photo")
+async def get_contact_photo(contact_id: str, request: Request):
+    guest = _guest(request.cookies)
+    contact = manager.store.get_contact(guest.id, contact_id) if guest else None
+    if contact is None or not os.path.isfile(contact.source_image):
+        return _error("File not found", 404)
+    return FileResponse(contact.source_image, media_type="image/jpeg",
+                        headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.post("/api/contacts/{contact_id}/call")
+async def call_contact(contact_id: str, request: Request):
+    """연락처에 건다 → 통화 세션. 준비된 연락처면 state=ready 로 바로 돌아온다(업로드·분석·대기 영상 생략)."""
+    guest = _guest(request.cookies)
+    if guest is None:
+        return _error(_NO_GUEST, 401)
+    try:
+        session = await run_in_threadpool(manager.start_call, guest.id, contact_id)
+    except ContactNotFound:
+        return _error(_NO_CONTACT, 404)
+    manager.store.touch_guest(guest)
     return JSONResponse({"session_id": session.session_id, "state": session.state})
 
 
+# ── 통화 세션 (만든 게스트만 — 다른 게스트에게는 없는 세션, LOG D26) ──
+
 @app.get("/api/session/{session_id}")
-async def get_session_state(session_id: str):
-    """준비 상태 — {state: preparing|ready|error, persona_done, persona_analyzed, idle_done, idle_total, error?}"""
-    session = manager.get_session(session_id)
+async def get_session_state(session_id: str, request: Request):
+    """준비 상태 — {state, persona_done, persona_analyzed, idle_done, idle_total, contact_name, error?}"""
+    session = manager.get_session(session_id, owner=_owner(request.cookies))
     if session is None:
         return _error("통화가 끝났거나 찾을 수 없어요.", 404)
     return JSONResponse(session.state_payload())
 
 
 @app.get("/api/idle/{session_id}")
-async def get_idle_videos(session_id: str):
+async def get_idle_videos(session_id: str, request: Request):
     """idle 영상 URL 목록"""
-    session = manager.get_session(session_id)
+    session = manager.get_session(session_id, owner=_owner(request.cookies))
     if session is None:
         return _error("Session not found", 404)
     idle_urls = [f"/media/{session_id}/{os.path.basename(v)}" for v in session.idle_videos]
@@ -317,13 +504,13 @@ async def send_message(request: Request):
     if len(text) > MAX_MESSAGE_CHARS:
         return _error(f"메시지는 {MAX_MESSAGE_CHARS}자까지 보낼 수 있어요.", 400)
 
-    if manager.get_session(session_id) is None:
+    if manager.get_session(session_id, owner=_owner(request.cookies)) is None:
         return _error("Session not found", 404)
     try:
         job_id = manager.submit_message(session_id, text)
     except SessionNotReady as e:
         if e.args and e.args[0] == "error":
-            return _error("통화를 준비하지 못했어요. 처음 화면에서 다시 시작해 주세요.", 409)
+            return _error("통화를 준비하지 못했어요. 홈에서 다시 걸어 주세요.", 409)
         return _error("아직 통화 준비 중이에요. 잠시만 기다려 주세요.", 409)
     except ValueError:  # 조회 직후 만료된 드문 경합
         return _error("Session not found", 404)
@@ -331,9 +518,10 @@ async def send_message(request: Request):
 
 
 @app.get("/api/status/{session_id}/{job_id}")
-async def get_status(session_id: str, job_id: str):
+async def get_status(session_id: str, job_id: str, request: Request):
     """작업 상태 폴링 (WS 미연결 시 폴백)"""
-    job = manager.get_job(session_id, job_id)
+    owned = manager.get_session(session_id, owner=_owner(request.cookies)) is not None
+    job = manager.get_job(session_id, job_id) if owned else None
     if job is None:
         return _error("Job not found", 404)
     msg = job_complete_message(session_id, job)
@@ -347,9 +535,9 @@ async def get_status(session_id: str, job_id: str):
 
 
 @app.get("/api/history/{session_id}")
-async def get_history(session_id: str):
+async def get_history(session_id: str, request: Request):
     """대화 기록"""
-    session = manager.get_session(session_id)
+    session = manager.get_session(session_id, owner=_owner(request.cookies))
     if session is None:
         return _error("Session not found", 404)
     return JSONResponse({"messages": list(session.conversation_history)})
@@ -360,13 +548,15 @@ async def get_history(session_id: str):
 # ──────────────────────────────────────────────
 
 @app.get("/media/{session_id}/{filename}")
-async def serve_media(session_id: str, filename: str):
-    """세션별 미디어(mp4·wav·jpg). sid·파일명 형식을 먼저 검사해 세션 폴더 밖을 열지 못하게 한다."""
+async def serve_media(session_id: str, filename: str, request: Request):
+    """세션별 미디어(mp4·wav·jpg). sid·파일명 형식을 먼저 검사하고, 세션이 가리키는 곳에서만 연다 —
+    idle·사진은 연락처 폴더, 응답은 세션 폴더(LOG D26). 남의 세션이면 404."""
     m = MEDIA_FILE_RE.fullmatch(filename)
     if not SESSION_ID_RE.fullmatch(session_id) or m is None:
         return _error("File not found", 404)
-    file_path = os.path.join(SESSION_DIR, session_id, filename)
-    if not os.path.isfile(file_path):
+    session = manager.get_session(session_id, owner=_owner(request.cookies))
+    file_path = manager.media_path(session, filename) if session else None
+    if file_path is None or not os.path.isfile(file_path):
         return _error("File not found", 404)
     ext = next(g for g in m.groups() if g)
     return FileResponse(file_path, media_type=MEDIA_TYPES[ext])
@@ -380,7 +570,8 @@ async def serve_media(session_id: str, filename: str):
 async def websocket_endpoint(websocket: WebSocket, session_id: str):
     await websocket.accept()
     # 없는 세션이면 4404 로 닫는다 — 클라이언트는 재연결을 멈추고 "통화 종료" 화면으로 간다(LOG D24).
-    if not SESSION_ID_RE.fullmatch(session_id) or not manager.touch(session_id):
+    owner = _owner(websocket.cookies)
+    if not SESSION_ID_RE.fullmatch(session_id) or manager.get_session(session_id, owner=owner) is None:
         await websocket.close(code=WS_CLOSE_NOT_FOUND)
         return
     _ws_connections.setdefault(session_id, set()).add(websocket)

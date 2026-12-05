@@ -36,6 +36,13 @@ REF_AUDIO_TOP_DB = 35.0                 # 최대 대비 이만큼 작은 프레�
 MAX_AUDIO_BYTES = 30 * 1024 * 1024      # 목소리 샘플 업로드 상한
 MAX_MESSAGE_CHARS = 500                 # 통화 메시지 1건 상한 (프론트 입력창 maxLength 와 동일)
 
+# === 게스트 계정 · 연락처 (TRD §13, LOG D26) ===
+GUEST_DIR = os.path.join(OUTPUT_DIR, "guests")   # <gid>/guest.json, contacts/<cid>/…
+GUEST_TTL_S = 30 * 24 * 3600            # 마지막 사용 후 30일이 지나면 게스트 전체 삭제(통화 중이면 보류)
+GUEST_COOKIE = "socall_guest"           # httpOnly·SameSite=Lax 쿠키 이름 — 값은 32자리 hex 게스트 id
+MAX_CONTACTS_PER_GUEST = 20             # 게스트당 연락처 상한 → 409
+MAX_NAME_CHARS = 30                     # 상대방·나의 이름 길이 상한 → 400
+
 # === LLM 설정 (Gemini 단일 + 서버 키 풀 로테이션, TRD §4 / LOG D22) ===
 # 비밀값은 backend/.env 에 둔다(.gitignore 대상). 형식은 backend/.env.example 참고.
 try:
@@ -93,4 +100,5 @@ NOISE_AMPLITUDE = 0.002
 # === 디렉토리 자동 생성 ===
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(SESSION_DIR, exist_ok=True)
+os.makedirs(GUEST_DIR, exist_ok=True)
 os.makedirs(SADTALKER_RESULT_DIR, exist_ok=True)

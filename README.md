@@ -13,7 +13,8 @@
 SoCall/
 ├── backend/            # Python 백엔드 소스 (FastAPI)
 │   ├── server.py           # FastAPI 서버 진입점 (REST/WS + React dist 서빙, 입력 검증)
-│   ├── session_manager.py  # 세션·작업 상태, GPU 단일 큐, 완료 이벤트, 만료 정리
+│   ├── session_manager.py  # 연락처 준비·통화 세션·작업 상태, GPU 단일 큐, 완료 이벤트, 만료 정리
+│   ├── guest_store.py      # 게스트 계정·연락처 디스크 저장 (output/guests/)
 │   ├── pipeline.py         # 한 턴 오케스트레이터 run_turn (LLM → TTS → 영상)
 │   ├── llm.py              # Gemini REST 클라이언트 + 키 풀 로테이션
 │   ├── persona.py          # 대화 내역 파싱·페르소나 분석·통화 프롬프트 (torch 무의존)
@@ -22,17 +23,17 @@ SoCall/
 │   ├── media.py            # ffmpeg 재인코딩
 │   ├── compat.py           # PyTorch 2.11+ 호환 패치
 │   ├── config.py           # 경로·모델·한도 설정값 (+ backend/.env)
-│   ├── tests/              # unittest (llm·persona·server, GPU 불필요)
+│   ├── tests/              # unittest (llm·persona·media·tts·guest_store·server, GPU 불필요)
 │   └── requirements.txt    # Python 의존성
 ├── frontend/           # React 18 + TS + Vite + Tailwind SPA
 │   ├── index.html
 │   ├── package.json
 │   ├── vite.config.ts      # base:'/', dev proxy(/api·/media·/ws → :8000)
 │   ├── src/
-│   │   ├── routes/         # SetupPage(업로드), CallPage(통화 화면 조립)
-│   │   ├── hooks/          # useJobRunner(WS+폴링), useVoiceInput(음성 루프), useWebAudio
-│   │   ├── lib/            # api.ts, ws.ts, speech.ts(음성 인식), chatFile.ts
-│   │   ├── components/     # VideoStage, ChatLog, VoicePanel, TextInputBar, Toast
+│   │   ├── routes/         # Welcome(게스트 시작)·Home(연락처)·NewContact(4단계)·Contact(프로필)·Settings·CallPage
+│   │   ├── hooks/          # useGuest(게스트 게이트), useCallContact, useJobRunner(WS+폴링), useVoiceInput(음성 루프), useWebAudio
+│   │   ├── lib/            # api.ts, ws.ts, speech.ts(음성 인식), chatFile.ts, fontScale.ts(글자 크기), format.ts
+│   │   ├── components/     # PageHeader, ContactAvatar, CallStatusScreen, VideoStage, ChatLog, VoicePanel, TextInputBar, Toast
 │   │   └── types/          # speech.d.ts (Web Speech API ambient 타입)
 │   └── dist/               # 빌드 산출물 — FastAPI가 서빙 (gitignored, 항상 빌드)
 ├── assets/             # 샘플 데이터
@@ -40,7 +41,8 @@ SoCall/
 │   ├── sample_voice.wav
 │   └── sample_chat.txt
 ├── output/             # 생성된 파일 (gitignored)
-│   ├── sessions/       # 세션별 미디어 (idle/response 영상, 음성)
+│   ├── guests/         # 게스트별 연락처 (정리한 사진·목소리, 말투 분석, 대기 영상) — 30일 미사용 시 삭제
+│   ├── sessions/       # 통화별 응답 영상·음성 (1시간 뒤 삭제)
 │   └── results/        # SadTalker 임시 출력
 ├── SadTalker/          # 토킹헤드 엔진 (별도 clone)
 └── .venv/              # Python 가상환경
@@ -51,12 +53,13 @@ SoCall/
 | 파일 | 역할 |
 |------|------|
 | `backend/server.py` | FastAPI 웹 서버. REST API, WebSocket 완료 푸시, 미디어 서빙(sid·파일명 검증), 업로드 크기 제한, React `dist/` 정적 서빙 + SPA 딥링크 폴백. 블로킹 작업은 이벤트 루프 밖에서 실행 |
-| `backend/session_manager.py` | 세션 생명주기. GPU 단일 큐(`max_workers=1`)로 idle 생성·응답 턴 직렬화, 작업 상태가 바뀌면 리스너(WS 푸시) 호출, 마지막 활동 기준 만료(작업 중이면 보류) |
+| `backend/session_manager.py` | 연락처 준비(말투 분석 ∥ 대기 영상, 한 번만)와 통화 세션 생명주기. GPU 단일 큐(`max_workers=1`)로 idle 생성·응답 턴 직렬화, 상태가 바뀌면 리스너(WS 푸시) 호출, 세션 1시간·게스트 30일 만료 |
+| `backend/guest_store.py` | 게스트 계정·연락처 저장(`output/guests/<gid>/`, 원자적 쓰기 + 메모리 캐시). 대화 원문은 쓰지 않는다 |
 | `backend/pipeline.py` | 한 턴 오케스트레이터 `run_turn(on_stage)` — `llm` → `tts` → `avatar`. UI 무의존, 실패는 예외 |
 | `backend/llm.py` | Gemini REST 호출 + 서버 키 풀 로테이션(429·타임아웃·5xx 시 다음 키) |
 | `backend/persona.py` | 카카오톡 대화 파싱, 페르소나 분석(`analyze_persona`), 통화 프롬프트(`build_call_persona_prompt`), 진입점 `resolve_persona`(실패 시 정적 폴백) |
 | `backend/tts.py` · `avatar.py` · `media.py` · `compat.py` | XTTS v2 합성 / SadTalker 영상·idle / ffmpeg H.264 / PyTorch 호환 패치. 무거운 라이브러리는 첫 사용 때 import |
-| `backend/config.py` | 모든 경로(`SESSION_DIR`, `SADTALKER_DIR`, `DIST_DIR` 등)와 모델·서버·한도 설정 집중 관리 |
+| `backend/config.py` | 모든 경로(`SESSION_DIR`, `GUEST_DIR`, `SADTALKER_DIR`, `DIST_DIR` 등)와 모델·서버·한도 설정 집중 관리 |
 | `frontend/` | React 18 + TS + Vite + Tailwind 모바일 SPA. `npm run build` 산출물(`frontend/dist/`)을 FastAPI가 서빙 |
 
 ## 기술 스택
@@ -81,34 +84,31 @@ SoCall/
 │                  backend/server.py (FastAPI)                 │
 │                                                             │
 │  ┌──────────────────────────────────────────────────────┐   │
-│  │  1. 설정 화면 (React SPA: /  →  SetupPage.tsx)       │   │
-│  │     frontend/src/routes/SetupPage.tsx                 │   │
-│  │                                                      │   │
-│  │  - 인물 사진 업로드 (jpg/png)                        │   │
-│  │  - 목소리 샘플 업로드 (wav/mp3)                      │   │
-│  │  - 대화 내역 입력 (텍스트)                           │   │
+│  │  0. 시작 (/welcome → "게스트로 시작하기")           │   │
+│  │     POST /api/guest → httpOnly 쿠키 socall_guest     │   │
+│  │  1. 홈 (/ → 연락처 목록) · 새 연락처 4단계 마법사     │   │
+│  │     frontend/src/routes/NewContactPage.tsx           │   │
+│  │  - 이름 → 사진(jpg/png) → 목소리 → 대화 내역(선택)    │   │
 │  │  - (키 입력 없음 — 서버 키 풀 사용)                   │   │
-│  │  - [통화 시작] 클릭                                  │   │
+│  │  - [저장하고 전화 걸기]                               │   │
 │  └──────────┬───────────────────────────────────────────┘   │
-│             │ POST /api/session                              │
+│             │ POST /api/contacts → POST /api/contacts/{id}/call │
 │             ▼                                               │
 │  ┌──────────────────────────────────────────────────────┐   │
-│  │  2. 세션 생성 (backend/session_manager.py)           │   │
-│  │     → 즉시 {session_id, state:"preparing"} 응답      │   │
-│  │  - 세션 디렉토리 생성, 파일 저장                     │   │
+│  │  2. 연락처 준비 (session_manager.py, 연락처당 한 번)  │   │
+│  │  - 사진·목소리 정규화 → output/guests/<gid>/contacts/ │   │
 │  │  - 아래 두 작업을 백그라운드 병렬 실행(WS session_state)│   │
 │  │  - analyze_persona() → 대화 내역 분석 후 동적 시스템 │   │
-│  │    프롬프트 생성 (best-effort, 실패 시 build_persona  │   │
-│  │    정적 폴백 — 세션 생성은 항상 성공)                │   │
-│  │  - generate_idle_videos() → idle 영상 3개 생성       │   │
-│  │    (저진폭 화이트노이즈 WAV + SadTalker)             │   │
+│  │    프롬프트 (대화가 없거나 실패하면 기본·정적 폴백)   │   │
+│  │  - generate_idle_videos() → idle 영상 2개 생성       │   │
+│  │  - 준비된 연락처에 다시 걸면 바로 ready (0.06초)     │   │
 │  └──────────┬───────────────────────────────────────────┘   │
 │             │ navigate → /call/{session_id} (클라이언트 라우팅)│
 │             ▼                                               │
 │  ┌──────────────────────────────────────────────────────┐   │
 │  │  3. 통화 화면 (React SPA: /call/:sessionId)          │   │
 │  │     frontend/src/routes/CallPage.tsx                 │   │
-│  │  - 준비 중엔 "전화 거는 중..." 화면, ready면 idle    │   │
+│  │  - 준비 중엔 "○○에게 전화 거는 중...", ready면 idle │   │
 │  │                                                      │   │
 │  │  ┌─ 초기화 ──────────────────────────┐               │   │
 │  │  │ - idle 영상 프리로드 (Blob URL)   │               │   │
@@ -179,14 +179,20 @@ SoCall/
 
 | 메서드 | 경로 | 설명 |
 |--------|------|------|
-| `POST` | `/api/session` | 세션 생성 (사진, 음성, 대화내역 업로드, `name` 상대방 이름, 선택적 `my_name`). 저장 후 즉시 `{session_id, state:"preparing"}` — 분석·idle 생성은 백그라운드. 사진 15MB·목소리 30MB 상한(413, 청크 전송 포함) |
-| `GET` | `/api/session/{session_id}` | 준비 상태 `{state: preparing\|ready\|error, persona_done, persona_analyzed, idle_done, idle_total, error?}` (없으면 404) |
+| `POST` / `GET` / `DELETE` | `/api/guest` | 게스트 계정 만들기(httpOnly 쿠키 `socall_guest`, 30일) / 정보 `{created_at, contact_count}`(없으면 401) / 모든 데이터 지우기 |
+| `GET` / `POST` | `/api/contacts` | 내 연락처 목록 / 연락처 만들기(사진, 목소리, 선택 대화 내역, `name`, 선택 `my_name`) — 저장 후 즉시 `{contact}`, 준비는 백그라운드. 사진 15MB·목소리 30MB(413), 20명까지(409) |
+| `GET` / `DELETE` | `/api/contacts/{contact_id}` | 연락처 조회 / 삭제(열린 통화도 끊김) |
+| `GET` | `/api/contacts/{contact_id}/photo` | 연락처 사진 |
+| `POST` | `/api/contacts/{contact_id}/call` | 전화 걸기 → `{session_id, state}` — 준비된 연락처면 `ready` |
+| `GET` | `/api/session/{session_id}` | 준비 상태 `{state: preparing\|ready\|error, persona_done, persona_analyzed, idle_done, idle_total, contact_name, error?}` (없거나 남의 세션이면 404) |
 | `GET` | `/api/idle/{session_id}` | idle 영상 URL 목록 |
 | `POST` | `/api/message` | 사용자 메시지 전송(최대 500자) → GPU 큐에 응답 턴 등록. 준비 중이면 409 |
 | `GET` | `/api/status/{session_id}/{job_id}` | 작업 상태 폴링(진행 중엔 `stage`·`response_text`) |
 | `GET` | `/api/history/{session_id}` | 대화 기록 조회 |
 | `GET` | `/media/{session_id}/{filename}` | 미디어 파일 서빙 — `idle_N.mp4`·`response_<id>.mp4/wav`·`source.jpg`만(원본 목소리는 비공개) |
-| `WS` | `/ws/{session_id}` | 실시간 알림 — `session_state`(준비 진행) · `job_stage`(llm/tts/video) · `job_complete`. 없는 세션은 close 4404 |
+| `WS` | `/ws/{session_id}` | 실시간 알림 — `session_state`(준비 진행) · `job_stage`(llm/tts/video) · `job_complete`. 없는·남의 세션은 close 4404 |
+
+> 세션 경로(`/api/session`·`/api/idle`·`/api/message`·`/api/status`·`/api/history`·`/media`·`/ws`)는 그 세션을 만든 게스트의 쿠키로만 열린다.
 | `GET` | `/{full_path:path}` | React SPA 서빙 + 딥링크 폴백 (`frontend/dist/index.html`) |
 
 ---
@@ -283,12 +289,14 @@ npm run dev
 | `TTS_MODEL` | `xtts_v2` | Coqui TTS 모델 |
 | `TTS_LANGUAGE` | `ko` | TTS 언어 (한국어) |
 | `SADTALKER_DIR` | `./SadTalker` | SadTalker 경로 |
-| `IDLE_VIDEO_COUNT` | `3` | 생성할 idle 영상 수 |
+| `IDLE_VIDEO_COUNT` | `2` | 생성할 idle 영상 수 (팰린드롬 루프) |
 | `IDLE_DURATION_SEC` | `3.0` | idle 영상 길이 (초) |
 | `NOISE_AMPLITUDE` | `0.002` | idle용 화이트노이즈 진폭 |
 | `SESSION_TTL_S` | `3600` | 마지막 활동 후 세션 보관 시간(작업 중이면 보류) |
 | `MAX_PHOTO_BYTES` / `MAX_AUDIO_BYTES` | `15MB` / `30MB` | 업로드 상한 |
 | `MAX_MESSAGE_CHARS` | `500` | 통화 메시지 1건 상한 |
+| `GUEST_TTL_S` | `30일` | 게스트 계정·연락처 보관 기간(마지막 사용 기준) |
+| `MAX_CONTACTS_PER_GUEST` / `MAX_NAME_CHARS` | `20` / `30` | 게스트당 연락처 수 / 이름 길이 상한 |
 
 ## 라이선스
 

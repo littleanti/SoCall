@@ -311,6 +311,16 @@ def build_call_persona_prompt(analysis: PersonaAnalysis) -> str:
     return "\n".join(lines)
 
 
+def build_contact_prompt(fields: dict | None, name: str, my_name: str = "") -> str:
+    """저장된 분석 필드로 통화 프롬프트를 다시 만든다(없으면 이름만 넣은 기본 프롬프트) — 연락처 보관용 (LOG D26).
+
+    대화 원문은 디스크에 두지 않으므로(DR-6) 서버 재시작 뒤에는 원문이 든 정적 폴백을 만들 수 없다.
+    """
+    return build_call_persona_prompt(
+        PersonaAnalysis(other_persona=fields or {}, my_persona=None, name=name, my_name=my_name or None)
+    )
+
+
 # ──────────────────────────────────────────────
 # 세션 생성용 진입점 (TRD §12.3)
 # ──────────────────────────────────────────────

@@ -7,17 +7,18 @@
 
 ```
 ┌──────────────── 브라우저 (모바일 React SPA, frontend/) ────────────────┐
-│ main.tsx → App.tsx (헤더 + 라우트)                                      │
-│   ├ routes/SetupPage.tsx  사진·음성·이름·대화 내역 → 세션                │
+│ main.tsx → GuestProvider → App.tsx (게스트 게이트 + 라우트 6개, D26)     │
+│   ├ routes/Welcome · Home(연락처) · NewContact(4단계) · Contact · Settings │
 │   └ routes/CallPage.tsx   통화 화면 조립 (VideoStage·ChatLog·VoicePanel) │
-│ hooks/ useJobRunner · useVoiceInput · useWebAudio                      │
-│ lib/api.ts · lib/ws.ts · lib/speech.ts · lib/chatFile.ts                │
+│ hooks/ useGuest · useCallContact · useJobRunner · useVoiceInput · …     │
+│ lib/api.ts · lib/ws.ts · lib/speech.ts · lib/chatFile.ts · fontScale    │
 └──────────────┬───────────────────────────────────────────────────────┘
                │ same-origin: REST(JSON/multipart) + WebSocket + /media
                ▼
 ┌──────────── FastAPI 단일 프로세스 (backend/, stateful, 단일 GPU) ───────┐
-│ server.py       REST · /media · WS 푸시 · 입력 검증 · dist 서빙          │
-│ session_manager Session/Job in-memory, GPU 큐(1) + 작업 리스너 · 만료     │
+│ server.py       REST · /media · WS 푸시 · 입력 검증 · 게스트 쿠키 · dist  │
+│ session_manager 연락처 준비·통화 세션/Job, GPU 큐(1) + 리스너 · 만료      │
+│ guest_store.py  게스트·연락처 디스크 저장(output/guests/) + 캐시 (D26)    │
 │ pipeline.py     run_turn: llm → tts → avatar (한 턴 오케스트레이터)       │
 │ llm.py          Gemini REST 클라이언트 + GeminiKeyPool(로테이션)         │
 │ persona.py      대화 파싱 · 페르소나 분석 · 통화 프롬프트 (torch 무의존)   │
@@ -29,7 +30,7 @@
  Gemini API generateContent (gemini-3.1-flash-lite)
 ```
 - 연산: TTS·SadTalker는 서버 GPU 전용, LLM도 서버 호출(한 턴 = 한 작업).
-- 데이터: 세션·대화·키는 프로세스 메모리, 미디어는 `output/sessions/<sid>/`.
+- 데이터: 게스트·연락처(정리한 사진·목소리, 이름, 말투 분석 필드, 대기 영상)는 `output/guests/<gid>/`에 보관(30일 미사용 삭제), 통화 세션·대화·키는 프로세스 메모리, 응답 미디어는 `output/sessions/<sid>/`(TTL 1시간). 대화 원문은 디스크에 쓰지 않는다(§13, LOG D26).
 - 동시성: 이벤트 루프에서는 블로킹 작업을 하지 않는다 — 페르소나 분석은 스레드풀, GPU 일(idle·응답 턴)은 단일 GPU 큐. 작업 완료는 GPU 워커가 리스너로 알리고 서버가 루프에 넘겨 WS로 푸시한다(LOG D23).
 - 서빙: FastAPI가 API·WS·`frontend/dist`를 같은 출처로 제공.
 
@@ -77,6 +78,10 @@
 | `SESSION_TTL_S` / `SESSION_CLEANUP_INTERVAL_S` | `3600` / `600` | 마지막 활동 기준 만료 / 검사 주기 (D23) |
 | `MAX_PHOTO_BYTES` / `MAX_AUDIO_BYTES` | `15MB` / `30MB` | 업로드 상한 → 413 (D23) |
 | `MAX_MESSAGE_CHARS` | `500` | `/api/message` 상한 → 400, 프론트 `maxLength` 동일 (D23) |
+| `GUEST_DIR` | `output/guests/` | 게스트·연락처 저장 루트, import 시 생성 (D26) |
+| `GUEST_TTL_S` | `30일` | 게스트 마지막 활동 기준 삭제(쿠키 Max-Age도 같음, 조회 때 갱신) (D26) |
+| `GUEST_COOKIE` | `"socall_guest"` | httpOnly·SameSite=Lax 쿠키 이름 (D26) |
+| `MAX_CONTACTS_PER_GUEST` / `MAX_NAME_CHARS` | `20` / `30` | 연락처 상한 → 409, 이름 길이 → 400, 프론트 `maxLength` 동일 (D26) |
 
 ### 3.2 백엔드 모듈 (`pipeline.py` + 단계 모듈, LOG D23 분리)
 | 모듈 | 책임 | torch import |
@@ -128,41 +133,42 @@ class AvatarError;  class FaceNotFoundError(AvatarError)            # 얼굴 미
 ```python
 Job(job_id=uuid4.hex[:8], status="pending"→"processing"→"done"|"error", stage=None|"llm"|"tts"|"video",
     response_text, video_filename, audio_filename, error, history_refs)   # .active = pending|processing
-Session(session_id=uuid4.hex[:12], session_dir, persona, source_image="source.jpg",
-        ref_audio="ref_audio.wav", idle_videos, conversation_history=[{role, content}], jobs,
-        state="preparing"|"ready"|"error", persona_done, idle_done, idle_total=IDLE_VIDEO_COUNT, error,
-        created_at, last_active, name, my_name, persona_fields, my_persona_fields, persona_analyzed)
-Session.state_payload() -> {state, persona_done, persona_analyzed, idle_done, idle_total, error?}
-SessionManager(_gpu=ThreadPoolExecutor(1), _io=ThreadPoolExecutor(4))
-SessionManager.create_session(photo, audio, chat_history, name="", my_name="") -> Session
-    # 입력 정규화(prepare_source_image·prepare_reference_audio, 실패 시 폴더 삭제 후 MediaInputError) + 정적 페르소나로 등록 후 반환.
+Session(session_id=uuid4.hex[:12], session_dir, persona, source_image, ref_audio,   # 사진·목소리·idle 은 연락처 폴더 경로
+        guest_id, contact_id, contact_name, idle_videos, conversation_history=[{role, content}], jobs,
+        state="preparing"|"ready"|"error", persona_done, persona_analyzed, idle_done, idle_total, error,
+        created_at, last_active)
+Session.state_payload() -> {state, persona_done, persona_analyzed, idle_done, idle_total, contact_name, error?}
+SessionManager(store=GuestStore(GUEST_DIR), _gpu=ThreadPoolExecutor(1), _io=ThreadPoolExecutor(4))
+SessionManager.create_contact(...) / start_call(gid, cid) / delete_contact / delete_guest / cleanup_guests / media_path   # §13.2 (D26)
+    # (D26에서 폐지) create_session(photo, audio, chat_history, …) — 통화는 모두 연락처로 건다.
 SessionManager.warmup()   # GPU 큐에 TTS·SadTalker 로딩 제출 (lifespan, WARMUP_ON_START) _prepare_persona(I/O 풀)·_prepare_idle(GPU 큐) 병렬 제출
-SessionManager.get_session(sid, touch=True)   # 조회 = 활동, last_active 갱신(락 안 — 만료 판정과 경합 없음)
+SessionManager.get_session(sid, touch=True, owner=None)   # 조회 = 활동, last_active 갱신(락 안). owner 가 다르면 None(갱신도 안 함, D26)
 SessionManager.submit_message(sid, text)      # state != ready → SessionNotReady. history에 user 추가 → GPU 큐에 run_turn
 SessionManager.set_job_listener(fn(sid, job))         # 단계 진입·완료·오류 — GPU 워커 스레드에서 호출
 SessionManager.set_session_listener(fn(sid, session)) # 분석 완료·idle k/N·ready·error — 워커 스레드에서 호출
 SessionManager.cleanup_expired(ttl=SESSION_TTL_S)   # now - last_active > ttl, 준비 중·활성 작업 세션은 건너뜀
 ```
-- 상태 전이(LOG D24): `persona_done` 이고 idle 영상이 있고 `idle_done >= idle_total`이면 `ready`. idle 생성 실패(`AvatarError` — 얼굴 미검출·SadTalker 불가)는 그 문구로, 그 밖의 예외는 고정 문구 + `logger.exception`으로 `error`. 실패 세션은 만료 정리 때 지운다. 분석 실패는 정적 페르소나를 유지할 뿐 상태를 막지 않는다(FR-35).
+- 상태 전이(LOG D24 → D26 연락처로 이동): 연락처가 `persona_done` 이고 idle 파일이 다 있고 `idle_done >= idle_total`이면 `ready`. idle 생성 실패(`AvatarError` — 얼굴 미검출·SadTalker 불가)는 그 문구로, 그 밖의 예외는 고정 문구 + `logger.exception`으로 `error`. 준비 중 연락처에 건 세션은 연락처 진행을 그대로 비춘다(`_mirror_locked`). 실패 세션은 만료 정리 때 지우고, 실패 연락처는 다시 걸면 다시 준비한다. 분석 실패는 정적 페르소나를 유지할 뿐 상태를 막지 않는다(FR-35).
 - 응답 텍스트는 `on_stage("tts")` 시점에 history에 넣는다. 작업이 어느 단계에서든 실패하면 그 작업이 넣은 dict(`job.history_refs`)만 **identity로** 지운다 — 큐에 줄 선 다른 턴의 메시지는 남는다(LOG D24, 예전엔 실패해도 남겨 두었다).
 - `job.error`: `LLMError`·`TTSError`·`AvatarError`는 메시지 그대로, 그 밖의 예외는 고정 문구 + 서버 로그(`logger.exception`).
 
 ### 3.4 `backend/server.py` — HTTP/WS 계약
+> 게스트·연락처 경로는 §13.3(LOG D26). 아래 세션 경로는 모두 **쿠키의 게스트가 세션을 만든 게스트일 때만** 응답한다 — 아니면 404(WS 4404).
 
 | 경로 | 요청 | 응답 |
 |---|---|---|
-| `POST /api/session` | multipart `photo`(≤15MB), `audio`(≤30MB, `audio/*`), `chat_history`, `name?`, `my_name?` | `{session_id, state:"preparing"}` — 검증·정규화·저장 후 즉시(실측 0.21s, 25초 음성 포함). 413 크기 초과(청크 전송 포함), 400 빈 파일·사진 아님·목소리 디코드 불가·말소리 3초 미만 |
-| `GET /api/session/{sid}` | — | `state_payload()` — `{state, persona_done, persona_analyzed, idle_done, idle_total, error?}` (404 "통화가 끝났거나 찾을 수 없어요.") |
+| (D26에서 폐지) `POST /api/session` | — | 1회성 업로드 통화 → `POST /api/contacts` + `POST /api/contacts/{cid}/call`(§13.3) |
+| `GET /api/session/{sid}` | — | `state_payload()` — `{state, persona_done, persona_analyzed, idle_done, idle_total, contact_name, error?}` (404 "통화가 끝났거나 찾을 수 없어요.") |
 | `GET /api/idle/{sid}` | — | `{idle_videos: ["/media/<sid>/idle_0.mp4", …]}` |
 | `POST /api/message` | JSON `{session_id, text}` (text ≤ 500자) | `{job_id}` (400 형식·빈 값·길이, 404 세션 없음, 409 준비 중·준비 실패 — 문구 구분) |
 | `GET /api/status/{sid}/{job}` | — | `{status, stage?, response_text?}` 진행 중 / done `video_url, audio_url, response_text` / error `error` |
 | `GET /api/history/{sid}` | — | `{messages: [{role, content}]}` |
-| `GET /media/{sid}/{file}` | sid `[0-9a-f]{12}`, file `idle_\d{1,2}.mp4 \| response_[0-9a-f]{8}.(mp4\|wav) \| source.jpg` (fullmatch) | mp4 / wav / jpg. 그 밖(원본 `ref_audio.wav`·idle 무음 wav 포함)·없음 404 |
+| `GET /media/{sid}/{file}` | sid `[0-9a-f]{12}`, file `idle_\d{1,2}.mp4 \| response_[0-9a-f]{8}.(mp4\|wav) \| source.jpg` (fullmatch) | mp4 / wav / jpg — `manager.media_path(session, file)`: idle·source는 연락처 폴더, response는 세션 폴더(D26). 그 밖(원본 `ref_audio.wav`·idle 무음 wav 포함)·없음·남의 세션 404 |
 | `WS /ws/{sid}` | 클라이언트 `ping`(30s) — 받을 때마다 세션 touch. 없는 세션·형식 위반은 accept 후 **close 4404**(클라이언트 재연결 중지), 만료 때도 4404로 닫는다 | `{type:"session_state", …state_payload}` · `{type:"job_stage", job_id, stage, response_text?}`(tts부터 텍스트) · `{type:"job_complete", job_id, status, video_url?, audio_url?, response_text?, error?}` |
 | `GET /{path}` | — | dist 실제 파일 또는 `index.html`, 미빌드 시 503 |
 - 오류 본문은 항상 `{error: "<사용자용 문구>"}`(프론트 `jsonOrThrow`가 그대로 토스트).
-- `/api/session`: 업로드를 1MB씩 읽어 상한 초과 시 중단한다. 순수 ASGI 미들웨어 `_SessionBodyLimit`가 `Content-Length > 사진+목소리+2MB`면 본문을 읽기 전에 413, Content-Length가 없으면(청크 전송) 받는 바이트를 세다가 넘는 순간 읽기를 끊고 앱 응답을 버린 뒤 413(LOG D24). 파일 저장은 `run_in_threadpool`, 준비는 매니저 백그라운드 — 이벤트 루프를 막지 않는다.
-- 푸시: lifespan이 루프를 잡고 `set_job_listener(_on_job_update)`(단계 → `job_stage`, 끝 → `job_complete`)·`set_session_listener(_on_session_update)`(→ `session_state`). 워커 스레드가 메시지를 스냅샷으로 만들어 `run_coroutine_threadsafe`로 넘기고(루프가 닫혔으면 코루틴을 닫고 버림), `_broadcast`는 세션별 `asyncio.Lock`으로 보내는 순서를 지킨다. lifespan이 `SESSION_CLEANUP_INTERVAL_S`마다 `cleanup_expired`를 스레드에서 돌리고 만료 세션의 소켓을 4404로 닫는다.
+- `POST /api/contacts`(D26 전 `/api/session`): 업로드를 1MB씩 읽어 상한 초과 시 중단한다. 순수 ASGI 미들웨어 `_UploadBodyLimit`가 `Content-Length > 사진+목소리+2MB`면 본문을 읽기 전에 413, Content-Length가 없으면(청크 전송) 받는 바이트를 세다가 넘는 순간 읽기를 끊고 앱 응답을 버린 뒤 413(LOG D24). 파일 저장은 `run_in_threadpool`, 준비는 매니저 백그라운드 — 이벤트 루프를 막지 않는다.
+- 푸시: lifespan이 루프를 잡고 `set_job_listener(_on_job_update)`(단계 → `job_stage`, 끝 → `job_complete`)·`set_session_listener(_on_session_update)`(→ `session_state`). 워커 스레드가 메시지를 스냅샷으로 만들어 `run_coroutine_threadsafe`로 넘기고(루프가 닫혔으면 코루틴을 닫고 버림), `_broadcast`는 세션별 `asyncio.Lock`으로 보내는 순서를 지킨다. lifespan이 `SESSION_CLEANUP_INTERVAL_S`마다 `cleanup_expired`·`cleanup_guests`를 스레드에서 돌리고 만료 세션의 소켓을 4404로 닫는다. 연락처·게스트 삭제도 그 세션들의 소켓을 4404로 닫는다(`_close_sockets`, D26).
 - 로그: `logging.basicConfig(INFO)` — 앱 로거(`session_manager`·`llm`)의 INFO가 보인다.
 
 ## 4. LLM — Gemini 단일 + 서버 키 풀 로테이션 (`backend/llm.py`, LOG D22)
@@ -194,15 +200,19 @@ GeminiClient.generate(system, messages, json_mode=False, max_output_tokens=512, 
 ```
 frontend/src/
 ├── main.tsx · App.tsx · index.css
-├── lib/ api.ts · ws.ts · speech.ts · chatFile.ts
-├── hooks/ useSessionSocket.ts · useSessionPrep.ts · useJobRunner.ts · useVoiceInput.ts · useWebAudio.ts
-├── components/ CallStatusScreen.tsx · VideoStage.tsx · ChatLog.tsx · VoicePanel.tsx · TextInputBar.tsx · Toast.tsx
-├── routes/ SetupPage.tsx · CallPage.tsx
+├── lib/ api.ts · ws.ts · speech.ts · chatFile.ts · fontScale.ts · format.ts
+├── hooks/ useGuest.tsx · useCallContact.ts · useTwoStep.ts · useSessionSocket.ts · useSessionPrep.ts · useJobRunner.ts · useVoiceInput.ts · useWebAudio.ts
+├── components/ PageHeader.tsx · ContactAvatar.tsx · icons.tsx · CallStatusScreen.tsx · VideoStage.tsx · ChatLog.tsx · VoicePanel.tsx · TextInputBar.tsx · Toast.tsx
+├── routes/ WelcomePage.tsx · HomePage.tsx · NewContactPage.tsx · ContactPage.tsx · SettingsPage.tsx · CallPage.tsx
 └── types/ speech.d.ts
 ```
+- 게스트 게이트(`App.tsx`): `useGuest().status` — `loading`(스플래시) · `offline`("다시 시도") · `none`(→ `/welcome`) · `guest`(`/welcome`이면 → `/`). 다른 요청이 401을 받으면 `markGone()`으로 `none`(→ 시작 화면).
+- 글자 크기(`lib/fontScale.ts`): `<html>` font-size 100·112.5·125%(rem 기반 Tailwind 전체가 함께 커짐), `localStorage socall.fontScale`, `main.tsx`가 첫 렌더 전에 적용.
+- 2단계 확인(`hooks/useTwoStep`): 첫 탭은 "한 번 더 누르면 …", 3초 안에 다시 누르면 실행 — 연락처 삭제·모두 지우기(통화 종료는 CallPage 자체 구현).
+- 준비 진행: 홈·프로필은 준비 중 연락처가 있으면 3초 폴링, 통화 화면은 §5.4.
 
 ### 5.2 `lib/api.ts`
-`createSession(FormData) -> {session_id, state}`, `getSession(sid) -> SessionState`, `sendMessage(sid, text)`, `getStatus(sid, job)`(`stage` 포함), `getIdle(sid)`, `getHistory(sid)` — 오류 응답의 `{error}`를 `ApiError(message, status)`로 던진다(404 → 만료 화면 판단, LOG D24). FormData Content-Type 수동 지정 금지. `lib/ws.ts`의 `connect(sid, onMessage(ServerMessage), onNotFound?)`는 `session_state`·`job_stage`·`job_complete` 유니언을 넘기고, close 코드 4404면 재연결하지 않고 `onNotFound`를 부른다(→ 만료 화면). `useJobRunner` 폴링도 404면 작업을 실패로 끝낸다(서버 재시작 대비).
+게스트·연락처 `getGuest`·`createGuest`·`deleteGuest`·`listContacts`·`getContact`·`createContact(FormData)`·`deleteContact`·`callContact(cid) -> {session_id, state}`·`contactPhotoUrl(cid)`(D26, 쿠키는 same-origin이라 fetch가 싣는다), `getSession(sid) -> SessionState`(`contact_name` 포함), `sendMessage(sid, text)`, `getStatus(sid, job)`(`stage` 포함), `getIdle(sid)`, `getHistory(sid)` — 오류 응답의 `{error}`를 `ApiError(message, status)`로 던진다(404 → 만료 화면 판단, LOG D24). FormData Content-Type 수동 지정 금지. (D26에서 `createSession` 폐지) `lib/ws.ts`의 `connect(sid, onMessage(ServerMessage), onNotFound?)`는 `session_state`·`job_stage`·`job_complete` 유니언을 넘기고, close 코드 4404면 재연결하지 않고 `onNotFound`를 부른다(→ 만료 화면). `useJobRunner` 폴링도 404면 작업을 실패로 끝낸다(서버 재시작 대비).
 
 ### 5.2b (D22에서 폐지) `lib/keyStore.ts`
 사용자 키 입력(BYOK)을 없애면서 `keyStore.ts`·`KeyInput.tsx`·`lib/config.ts`를 삭제했다.
@@ -216,8 +226,9 @@ frontend/src/
 | 세션 ID / 종료 | `useParams()` / `navigate('/')` + cleanup |
 
 ### 5.4 CallPage 상태머신 (LOG D23 분해, D24 준비·단계·재전송)
-- 준비: `useSessionPrep` phase `loading → preparing → ready | error | missing`. ready 전에는 `CallStatusScreen`(사진은 세션 존재가 확인된 preparing·error에서만 요청, 펄스·"얼굴을 준비하고 있어요 (k/N)"·경과 초·"처음으로"). 상태는 GET + 2s 폴링(WS가 붙기 전 전이를 놓치지 않게)과 WS `session_state`를 함께 받고, 끝난 phase는 덮어쓰지 않는다. 404 → missing("통화가 끝났어요").
+- 준비: `useSessionPrep` phase `loading → preparing → ready | error | missing`. ready 전에는 `CallStatusScreen`("○○에게 전화 거는 중...", 사진은 세션 존재가 확인된 preparing·error에서만 요청, 펄스·"얼굴을 준비하고 있어요 (k/N)"·경과 초, 기다리는 동안 빨간 "끊기"(준비는 연락처에서 계속), 끝 상태면 "홈으로" — D26). 상태는 GET + 2s 폴링(WS가 붙기 전 전이를 놓치지 않게)과 WS `session_state`를 함께 받고, 끝난 phase는 덮어쓰지 않는다. 404 → missing("통화가 끝났어요").
 - 통화: `IDLE ⇄ WAITING(llm → tts → video 문구) → PLAYING → IDLE` (음성: `LISTENING → WAITING → PLAYING → LISTENING`). tts 단계에서 응답 말풍선을 먼저 띄우고, 실패하면 그 말풍선을 지우고 사용자 말풍선을 `failed`로 표시("↻ 다시 보내기" — 같은 말풍선으로 재전송), 상태 문구는 2.5초 뒤 음성 재청취가 덮는다. 통화 종료는 2단계(3초).
+- 화면(D26): 전체 높이(`h-dvh`, 전역 헤더 없음), 상단 바에 상대 이름(`contact_name`)·통화 시간(`clock`, ready 순간부터). 끝내면 `navigate('/')` + 토스트 "통화를 마쳤어요 · m분 s초"(연결된 통화만).
 - `App.tsx`는 `<CallPage key={sessionId}/>`로 세션이 바뀌면 다시 마운트한다(이전 세션의 idle·대화가 섞이지 않게).
 - `CallPage`는 화면 상태(status·loading·sending·messages·input)와 조각 연결만 맡는다:
 
@@ -254,9 +265,13 @@ python backend/server.py                        # repo 루트에서, :8000
 - XSS: React 텍스트 렌더링. 로그: 키·대화·프롬프트 금지, 페르소나 로그는 bool/enum(DR-7).
 - 입력 경계(D23·D24): `/media` sid·파일명 fullmatch **화이트리스트**(클라이언트용 idle mp4·응답 mp4/wav·source.jpg만 — 원본 목소리 `ref_audio.wav`는 서빙하지 않음), 업로드 15MB/30MB·본문 상한(Content-Length + 청크 바이트 계수), 메시지 500자, `/api/message` 본문 타입 검증, WS sid 형식·존재 검증(4404). 내부 예외 문자열은 사용자에게 보내지 않는다(고정 문구 + 서버 로그).
 - 해소된 한계(D21 기록 → D23): `/media` 형식 미검증, 업로드 크기 무제한, `/api/session` 이벤트 루프 블로킹.
+- 게스트 계정(D26): 쿠키 `socall_guest` = 서버가 만든 32hex 무작위 id(`secrets`), `HttpOnly`(스크립트에서 못 읽음)·`SameSite=Lax`·`Path=/`·`Max-Age=30일`, https면 `Secure`. id 형식(`[0-9a-f]{32}`·연락처 `[0-9a-f]{12}`)을 먼저 확인한 뒤에만 경로를 만든다(경로 조작 차단). 모든 연락처·세션·미디어·WS는 쿠키 게스트 기준으로만 찾는다 — 남의 것은 "없음"(404/4404)으로 답해 존재도 드러내지 않는다.
+- CSRF: 쿠키 인증이지만 `SameSite=Lax`라 다른 사이트의 POST·DELETE(폼·fetch)에는 쿠키가 실리지 않는다. 다만 쿠키 없이 온 교차 사이트 POST의 **응답** `Set-Cookie`는 저장되므로(최상위 이동) 다른 사이트의 자동 제출 폼이 `POST /api/guest`로 게스트 쿠키를 새 게스트로 덮어써 연락처를 잃게 할 수 있었다(독립 리뷰 HIGH) → 순수 ASGI `_SameOriginWrites`(가장 바깥)가 `/api/*`의 POST·PUT·PATCH·DELETE를 본문을 읽기 전에 거른다: `Sec-Fetch-Site`가 있으면 `same-origin`·`none`만, 없으면 `Origin` netloc = `Host`만(`null` 거부), 둘 다 없으면(curl·테스트) 통과 → 403. GET은 읽기 전용(게스트 만료 갱신만). WS는 `SameSite=Lax`라 교차 사이트 핸드셰이크에 쿠키가 실리지 않고 sid도 무작위. 남은 위험 — 같은 사이트(서브도메인) 공격자, 오래된 브라우저는 범위 밖(단일 인스턴스 신뢰 모델, PRD R11).
+- `Secure` 쿠키: 요청 scheme이 https일 때만 붙인다. TLS를 끝내는 프록시 뒤에서는 uvicorn이 `X-Forwarded-Proto`를 믿어야 한다 — 기본값 `proxy_headers=True`·`forwarded_allow_ips=127.0.0.1`이라 같은 호스트 프록시는 그대로, 다른 호스트면 `FORWARDED_ALLOW_IPS` 설정 필요. 같은 이유로 `Host`를 바꾸는 프록시 뒤에서는 `Sec-Fetch-Site`를 보내지 않는 오래된 브라우저의 쓰기 요청이 `Origin`≠`Host`로 403이 될 수 있다(프록시가 `Host`를 보존해야 한다).
+- 남용: 게스트 생성은 누구나 가능 → 연락처 20명·업로드 상한·30일 만료로 디스크 사용을 묶는다. 공개 배포 시 생성 속도 제한 필요(PRD R11).
 
 ## 10. 테스트 전략
-- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_media.py`(사진 정규화·무음 검출·참조 음성·m4a(색인 끝 포함)·겹침 병합·팰린드롬 16), `test_tts.py`(텍스트 정규화·후처리 4), `test_server.py`(미디어 화이트리스트·업로드 제한(청크 포함)·메시지 검증·비동기 준비와 `session_state` 순서·준비 중 409·얼굴 미검출 → error·`job_stage` 순서·실패 롤백·WS 4404·만료 18). 서버 import가 torch를 끌어오지 않아 약 1초.
+- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_media.py`(사진 정규화·무음 검출·참조 음성·m4a(색인 끝 포함)·겹침 병합·팰린드롬 16), `test_tts.py`(텍스트 정규화·후처리 4), `test_guest_store.py`(저장 왕복·ID 형식·디스크에 프롬프트/대화 없음·이름만 프롬프트·재시작 정규화·한도/정렬·남의 게스트 차단·삭제 후 늦은 저장 차단·지워진 게스트에 연락처 거부·rmtree 락 밖·고아 정리·만료 11), `test_server.py`(미디어 화이트리스트·게스트 API/쿠키·업로드 제한(청크 포함)·WS 4404(남의 세션 포함)·연락처 → 첫 통화 비춤 → 다시 걸기 즉시 ready(idle 1회)·대화 없는 연락처·한도/입력 오류·남의 게스트 404·실패 연락처 재준비·삭제 시 세션 정리·메시지 검증·`job_stage` 순서·실패 롤백·만료(소유·게스트 만료)·교차 사이트 쓰기 403·빈 owner·삭제 경합(걸기·업로드)·SadTalker 문구 비노출·파일 없는 성공 → error 34) — 합계 87(D26, 리뷰 반영 후). 서버 import가 torch를 끌어오지 않아 약 1초.
 - 정적 게이트: `npm run build`, `python -m py_compile backend/*.py`. 변경마다 적대적 리뷰.
 - live(GPU·브라우저 필요)는 `RUNBOOK.md` — 5a LLM 경로, 5b 모바일 재생, 5c 딥링크·WS, 6 음성, 6g 트리아지.
 
@@ -329,7 +344,7 @@ extract_other_fields(a)       # raw/dict 아님/핵심 필드 전무 → None
 PersonaResult(prompt, fields, my_fields, analyzed) / resolve_persona(chat_history, name, my_name)
 ```
 
-### 12.3 `resolve_persona` 계약 (`create_session`이 호출)
+### 12.3 `resolve_persona` 계약 (연락처 준비 `_prepare_persona`가 호출, D26)
 ```python
 cleaned = parse_kakao_chat_tail(chat_history, PERSONA_ANALYSIS_MAX_CHARS)
 result = PersonaResult(prompt=build_persona(cleaned))       # 기본 = 정적 폴백
@@ -340,16 +355,75 @@ if cleaned and name:
     except Exception: return result                           # 어떤 예외도 세션 생성을 막지 않는다
     if other is not None: return PersonaResult(build_call_persona_prompt(analysis), other, analysis.my_persona, True)
 return result
-# create_session: logger.info("session %s persona analyzed=%s", …)   # bool만
+# _prepare_persona: 대화가 비면 호출하지 않는다(→ Contact.prompt() 이름만 기본 프롬프트). logger.info("contact %s persona analyzed=%s", …)   # bool만
 ```
 - 카카오톡 머리말: 실제 PC export 첫 줄은 `"OOO 님과 카카오톡 대화"`(`assets/sample_chat.txt`) — D23 전까지 패턴이 `님과의`만 잡아 머리말이 하나도 걷히지 않았다 → `님과의?`(서버·프론트 `chatFile.ts` 동일).
 
-### 12.4 `/api/session` 계약
-§3.4 표. 응답에 페르소나 요약·어휘·대화 원문 미포함(DR-6/7).
+### 12.4 연락처 계약 (D26 전 `/api/session`)
+§13.3 표. 응답에 페르소나 요약·어휘·대화 원문 미포함(DR-6/7). 디스크 `contact.json`에는 분석 필드(`persona_fields`)만 — 대화 원문·정적 폴백 프롬프트는 메모리(`Contact.runtime_prompt`)에만.
 
 ### 12.5 프론트 계약
 - `lib/chatFile.ts`: `MAX_CHAT_CHARS = 6000`, `parseKakaoChatTail(raw, max?)`.
-- FormData: `photo`, `audio`, `chat_history`(제출 시 1회 정규화), `name`(필수), `my_name`(선택, 빈 값 생략). 파일은 `readAsText(file, 'utf-8')`.
+- FormData(`NewContactPage`): `photo`, `audio`, `chat_history`(선택 — 제출 시 1회 정규화, 비면 생략), `name`(필수, ≤30자), `my_name`(선택, 빈 값 생략). 파일은 `readAsText(file, 'utf-8')`.
 
 ### 12.6 프라이버시 체크리스트
-대화 원문·persona_fields·raw는 in-memory만, `/api/history`는 messages만, 로그는 bool/enum만.
+대화 원문·raw·정적 폴백 프롬프트는 in-memory만, `persona_fields`는 게스트 폴더 `contact.json`에만(응답 미포함), `/api/history`는 messages만, 로그는 bool/enum만.
+
+## 13. 게스트 계정 · 연락처 (LOG D26)
+
+> 요구사항 PRD §4.9, 화면 `WIREFRAMES.md`. 실측: 첫 통화(연락처 저장 → 대기 영상 2개 준비 끝) 약 25초, 준비된 연락처 다시 걸기는 📞 탭 → 통화 화면 0.04초 · 대기 영상 재생 0.06초(2026-12-05, 로컬 GPU).
+
+### 13.1 저장 구조
+```
+output/guests/<gid: 32 hex>/
+  guest.json                         {id, created_at, last_active}
+  contacts/<cid: 12 hex>/
+    contact.json                     {id, name, my_name, created_at, last_called_at, call_count,
+                                      persona_done, persona_analyzed, persona_fields|null,
+                                      state: preparing|ready|error, error}   (idle_total 은 저장 안 함 — 읽을 때 IDLE_VIDEO_COUNT)
+    source.jpg · ref_audio.wav       정규화본 (D25 prepare_*)
+    idle_0.mp4 · idle_1.mp4 · _3dmm/  한 번 만든 대기 영상·3DMM 캐시 (idle_N.wav 무음은 서빙 안 함)
+output/sessions/<sid>/               통화별 응답 wav/mp4 (TTL 1시간, 지금과 같음)
+```
+- 대화 원문과 원문이 든 정적 폴백 프롬프트는 디스크에 쓰지 않는다 — 연락처 객체의 메모리 필드로만 두어 서버가 살아 있는 동안의 통화에 쓴다. 재시작 뒤에는 저장된 분석 필드로 프롬프트를 다시 만들고, 분석이 없으면 이름만 넣은 기본 프롬프트를 쓴다.
+- 서버 재시작 시(`_normalize_loaded`) `state=preparing`으로 남은 연락처는 대기 영상이 다 있으면 `ready`, 아니면 `error`("준비가 중단됐어요. 다시 걸면 다시 준비해요."). `ready`인데 대기 영상이 모자라면(파일 삭제·`IDLE_VIDEO_COUNT` 증가) `error`. 다시 걸면 대기 영상을 다시 만든다. 불러온 연락처는 `persona_done=True`(말투는 저장된 필드 또는 기본 프롬프트).
+- 쓰기는 원자적(`mkstemp` + `os.replace`). 게스트 `last_active`는 메모리에서 갱신하고 디스크에는 10분(`GUEST_TOUCH_PERSIST_S`)마다만 쓴다.
+- 삭제는 락 안에서 폴더를 `<root>/.trash-<hex>`로 옮기기만 하고(`_detach_locked`) `rmtree`는 락 밖에서 — 이벤트 루프에서 부르는 `get_guest`가 디스크 삭제를 기다리지 않게(독립 리뷰). `sweep_orphans`(게스트 정리 주기)가 남은 `.trash-*`와 `guest.json`이 **없는** 게스트 폴더(1시간 유예, `ORPHAN_GRACE_S` — 잠깐 못 읽는 경우는 지우지 않음)를 치운다.
+- 삭제 경합(독립 리뷰): `new_contact`는 지워진 게스트면 `GuestNotFound`(→ 401), `create_contact`는 미디어를 쓴 뒤 락 안에서 `deleted`를 다시 보고 준비를 시작하지 않는다. `start_call`은 락 안에서 `deleted`면 `ContactNotFound` — 삭제가 `deleted` 표시 뒤 같은 락으로 세션을 정리하므로 빠짐없이 걸러진다. idle 생성이 성공했는데 파일이 모자라면 `error`(preparing에 갇히지 않게). SadTalker 오류 문구(경로·로그 포함)는 화면·디스크에 싣지 않고 고정 문구 — 얼굴 미검출(`FaceNotFoundError`)만 그 안내 문구.
+
+### 13.2 모듈
+```python
+# guest_store.py — 디스크 + 메모리 캐시, 락 하나. GPU·LLM 무의존
+GuestStore(root).create_guest() / get_guest(gid) / touch_guest(guest) / delete_guest(gid) -> [Contact]
+               .guest_ids() / expired_guest_ids(ttl, now)
+               .list_contacts(gid) / new_contact(guest, name, my_name)  # 20명 초과 → ContactLimitError, 지워진 게스트 → GuestNotFound
+               .get_contact(gid, cid) / save_contact(contact)  # deleted 면 쓰지 않음
+               .delete_contact(gid, cid) / discard_contact(contact) / purge_deleted(contact) / sweep_orphans(now)
+Contact(id, guest_id, dir, name, my_name, created_at, last_called_at, call_count, state, error,
+        persona_done, persona_analyzed, persona_fields, idle_done, idle_total, runtime_prompt*, deleted*)   # * 메모리 전용
+Contact.prompt() -> str          # runtime_prompt(이번 실행의 분석·정적 폴백) > 저장된 분석 필드(build_contact_prompt) > 이름만 넣은 기본 프롬프트
+Contact.public() -> dict          # 응답용 — 분석 필드·프롬프트 미포함
+# session_manager.py
+SessionManager.create_contact(guest, photo, audio, chat, name, my_name) -> Contact   # 정규화 저장 → 분석(I/O) ∥ idle(GPU)
+SessionManager.start_call(gid, cid) -> Session    # 준비된 연락처면 ready 세션, 준비 중이면 연락처 진행을 비춤, 실패면 idle 재준비(락 안에서 원자적). call_count·last_called_at 갱신. 없으면 ContactNotFound
+SessionManager.delete_contact(gid, cid) / delete_guest(gid) -> 닫을 세션 id 목록
+SessionManager.cleanup_guests(ttl) -> 지운 게스트 id   # 살아 있는 세션이 있으면 건너뜀
+SessionManager.media_path(session, filename) -> str | None  # idle·source → 연락처 폴더, response → 세션 폴더
+# 락 순서: SessionManager._lock → GuestStore._lock (반대 방향 금지). 연락처 필드 변경·저장은 매니저 락 안에서.
+# 삭제: Contact.deleted 표시 → 늦게 끝난 준비 작업의 저장을 건너뛰고, _prepare_idle 끝에 purge_deleted 로 SadTalker 가 다시 만든 폴더를 치운다.
+```
+
+### 13.3 HTTP 계약
+| 경로 | 요청 | 응답 |
+|---|---|---|
+| `POST /api/guest` | — | `{guest: {created_at, contact_count}}` + `Set-Cookie: socall_guest=<gid>; HttpOnly; SameSite=Lax; Path=/; Max-Age=30일` (이미 유효한 쿠키면 그 게스트 — 두 번 눌러도 하나) |
+| `GET /api/guest` | 쿠키 | `{created_at, contact_count}` (쿠키 갱신) / 401 |
+| `DELETE /api/guest` | 쿠키 | 연락처·세션 전부 삭제(소켓 4404) + 쿠키 제거 |
+| `GET /api/contacts` | 쿠키 | `{contacts: [public]}` 최근 통화 순 |
+| `POST /api/contacts` | multipart `photo`(≤15MB), `audio`(≤30MB), `chat_history?`, `name`(≤30자), `my_name?` | `{contact}` 즉시(`state=preparing`) — 400 이름 없음·길이·빈 파일·사진 아님·목소리 디코드 불가·말소리 3초 미만, 409 20명 초과, 413 크기 |
+| `GET/DELETE /api/contacts/{cid}` | 쿠키 | `{contact}` / 삭제(연결 세션 소켓 4404) — 남의 연락처·없음 404 |
+| `GET /api/contacts/{cid}/photo` | 쿠키 | image/jpeg (`Cache-Control: private`) |
+| `POST /api/contacts/{cid}/call` | 쿠키 | `{session_id, state}` |
+- 세션 경로(`/api/session/{sid}`·`/api/idle`·`/api/history`·`/api/status`·`/api/message`·`/media`·`/ws`)는 세션의 게스트와 쿠키가 같을 때만 — 다르면 404 / WS 4404.
+- 게스트가 필요한 경로에 쿠키가 없거나 지워진 게스트면 401("게스트 계정이 없어요. 처음 화면에서 다시 시작해 주세요.") → 프론트가 시작 화면으로 보낸다.
+- `public` 연락처: `{id, name, my_name, state, persona_done, persona_analyzed, idle_done, idle_total, error?, created_at, last_called_at, call_count}`.

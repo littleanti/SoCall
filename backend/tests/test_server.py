@@ -4,8 +4,9 @@
 """
 
 import asyncio
+import concurrent.futures
+import json
 import os
-
 import shutil
 import sys
 import tempfile
@@ -17,27 +18,56 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fastapi.testclient import TestClient  # noqa: E402
+from starlette.requests import Request  # noqa: E402
+from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
 import server  # noqa: E402
 server.WARMUP_ON_START = False  # lifespan 이 TTS·SadTalker 를 올리지 않게 (LOG D25)
+import guest_store  # noqa: E402
 import session_manager  # noqa: E402
-from avatar import FaceNotFoundError  # noqa: E402
+from avatar import AvatarError, FaceNotFoundError  # noqa: E402
+from config import GUEST_COOKIE  # noqa: E402
+from guest_store import GuestStore  # noqa: E402
 from persona import PersonaResult  # noqa: E402
 from pipeline import TurnResult, STAGE_LLM, STAGE_TTS, STAGE_VIDEO  # noqa: E402
 from session_manager import Job, Session, SessionManager  # noqa: E402
 
 SID = "0123456789ab"
+FILES = {"photo": ("a.jpg", b"img", "image/jpeg"), "audio": ("a.wav", b"wav", "audio/wav")}
+
+
+def _req(gid: str) -> Request:
+    """핸들러를 직접 부를 때 쓰는 쿠키 달린 요청 (HTTP 클라이언트는 ../ 를 정규화해 버린다)."""
+    return Request({"type": "http", "headers": [(b"cookie", f"{GUEST_COOKIE}={gid}".encode())]})
 
 
 class TempDirCase(unittest.TestCase):
+    """임시 게스트 저장소 + 세션 폴더로 server.manager 를 돌린다. self.client 는 self.guest 의 쿠키를 단다."""
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="socall_test_")
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.store = GuestStore(os.path.join(self.tmp, "guests"))
+        for p in (mock.patch.object(server.manager, "store", self.store),
+                  mock.patch.object(session_manager, "SESSION_DIR", os.path.join(self.tmp, "sessions"))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(server.manager._sessions.clear)
+        self.guest = self.store.create_guest()
+        self.client = self.client_for(self.guest.id)
+
+    @staticmethod
+    def client_for(gid: str | None) -> TestClient:
+        client = TestClient(server.app)
+        if gid:  # 서버가 내려주는 쿠키(Domain 없음 → testserver.local)와 같은 자리에 둬야 덮어써진다
+            client.cookies.set(GUEST_COOKIE, gid, domain="testserver.local")
+        return client
 
     def add_session(self, mgr, sid=SID, **kw):
         d = os.path.join(self.tmp, sid)
         os.makedirs(d, exist_ok=True)
         kw.setdefault("state", "ready")
+        kw.setdefault("guest_id", self.guest.id)
         s = Session(session_id=sid, session_dir=d, persona="p", source_image=os.path.join(d, "source.jpg"),
                     ref_audio=os.path.join(d, "ref_audio.wav"), **kw)
         mgr._sessions[sid] = s
@@ -47,50 +77,55 @@ class TempDirCase(unittest.TestCase):
 class MediaTests(TempDirCase):
     def setUp(self):
         super().setUp()
-        os.makedirs(os.path.join(self.tmp, SID))
-        with open(os.path.join(self.tmp, SID, "idle_0.mp4"), "wb") as f:
-            f.write(b"fake-mp4")
+        self.contact_dir = os.path.join(self.tmp, "contact")
+        os.makedirs(self.contact_dir)
+        for name, data in (("idle_0.mp4", b"fake-mp4"), ("source.jpg", b"jpg"), ("ref_audio.wav", b"voice")):
+            with open(os.path.join(self.contact_dir, name), "wb") as f:
+                f.write(data)
         with open(os.path.join(self.tmp, "secret.txt"), "w") as f:
             f.write("secret")
-        p = mock.patch.object(server, "SESSION_DIR", self.tmp)
-        p.start()
-        self.addCleanup(p.stop)
-        self.client = TestClient(server.app)
+        s = self.add_session(server.manager)
+        s.idle_videos = [os.path.join(self.contact_dir, "idle_0.mp4")]
+        s.source_image = os.path.join(self.contact_dir, "source.jpg")
+        s.ref_audio = os.path.join(self.contact_dir, "ref_audio.wav")
 
-    def test_serves_valid_file_with_type(self):
+    def test_idle_and_photo_come_from_contact_folder(self):
         r = self.client.get(f"/media/{SID}/idle_0.mp4")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.headers["content-type"], "video/mp4")
         self.assertEqual(r.content, b"fake-mp4")
+        r = self.client.get(f"/media/{SID}/source.jpg")
+        self.assertEqual((r.status_code, r.headers["content-type"]), (200, "image/jpeg"))
+
+    def test_other_guest_and_no_cookie_get_404(self):
+        other = self.store.create_guest()
+        for client in (self.client_for(other.id), self.client_for(None)):
+            self.assertEqual(client.get(f"/media/{SID}/idle_0.mp4").status_code, 404)
 
     def test_rejects_bad_session_id_and_filename(self):
-        # 핸들러에 직접 — HTTP 클라이언트는 ../ 를 정규화해 다른 라우트(SPA 폴백)로 보내 버린다.
+        gid = self.guest.id
         for sid, name in (
             (SID, "../secret.txt"),        # 경로 탈출
             (SID, "secret.txt"),           # 허용하지 않는 확장자
             ("../x", "idle_0.mp4"),        # sid 형식 위반
             (SID.upper(), "idle_0.mp4"),   # 대문자 sid
             (SID, "idle_0.mp4\n"),         # 끝 개행 (re.match + $ 였다면 통과)
-            (SID, "nope.mp4"),             # 형식은 맞지만 없는 파일
+            (SID, "idle_5.mp4"),           # 형식은 맞지만 없는 영상
         ):
             with self.subTest(sid=sid, name=name):
-                r = asyncio.run(server.serve_media(sid, name))
-                self.assertEqual(r.status_code, 404)
+                self.assertEqual(asyncio.run(server.serve_media(sid, name, _req(gid))).status_code, 404)
 
     def test_serves_only_client_facing_files(self):
-        # 응답 영상·음성과 사진은 내주고, 원본 목소리·idle 무음 wav 는 파일이 있어도 404 (LOG D24)
+        # 응답 영상·음성은 세션 폴더에서. 원본 목소리·idle 무음 wav 는 파일이 있어도 404 (LOG D24)
         d = os.path.join(self.tmp, SID)
-        for name in ("response_0a1b2c3d.wav", "source.jpg", "ref_audio.wav", "idle_0.wav"):
+        for name in ("response_0a1b2c3d.wav", "ref_audio.wav", "idle_0.wav"):
             with open(os.path.join(d, name), "wb") as f:
                 f.write(b"data")
-        for name, ctype in (("response_0a1b2c3d.wav", "audio/wav"), ("source.jpg", "image/jpeg")):
-            with self.subTest(name=name):
-                r = self.client.get(f"/media/{SID}/{name}")
-                self.assertEqual(r.status_code, 200)
-                self.assertEqual(r.headers["content-type"], ctype)
+        r = self.client.get(f"/media/{SID}/response_0a1b2c3d.wav")
+        self.assertEqual((r.status_code, r.headers["content-type"]), (200, "audio/wav"))
         for name in ("ref_audio.wav", "idle_0.wav", "response_xyz.mp4", "source.png"):
             with self.subTest(name=name):
-                self.assertEqual(asyncio.run(server.serve_media(SID, name)).status_code, 404)
+                self.assertEqual(asyncio.run(server.serve_media(SID, name, _req(self.guest.id))).status_code, 404)
 
     def test_encoded_traversal_never_serves_outside_file(self):
         for path in (f"/media/{SID}/..%2Fsecret.txt", "/media/..%2F..%2F/secret.txt", f"/media/{SID}/%2e%2e/secret.txt"):
@@ -98,40 +133,105 @@ class MediaTests(TempDirCase):
                 self.assertNotIn(b"secret", self.client.get(path).content)
 
 
-class UploadLimitTests(unittest.TestCase):
+class GuestApiTests(TempDirCase):
+    def test_create_sets_httponly_cookie_and_is_idempotent(self):
+        client = self.client_for(None)
+        self.assertEqual(client.get("/api/guest").status_code, 401)
+        r = client.post("/api/guest")
+        self.assertEqual(r.status_code, 200)
+        cookie = r.headers["set-cookie"].lower()
+        self.assertIn("httponly", cookie)
+        self.assertIn("samesite=lax", cookie)
+        gid = client.cookies.get(GUEST_COOKIE)
+        self.assertIsNotNone(self.store.get_guest(gid))
+        client.post("/api/guest")                                    # 다시 눌러도 같은 게스트
+        self.assertEqual(client.cookies.get(GUEST_COOKIE), gid)
+        self.assertEqual(client.get("/api/guest").json()["contact_count"], 0)
+
+    def test_cross_site_writes_are_rejected(self):
+        # 다른 사이트의 자동 제출 폼이 게스트 쿠키를 새 게스트로 덮어쓰거나 데이터를 지우지 못한다 (리뷰 D26)
+        for headers in ({"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"},
+                        {"Origin": "https://evil.example"}, {"Origin": "null"}):
+            with self.subTest(headers=headers):
+                r = self.client.post("/api/guest", headers=headers)
+                self.assertEqual(r.status_code, 403)
+                self.assertNotIn("set-cookie", r.headers)
+                self.assertEqual(self.client.delete("/api/guest", headers=headers).status_code, 403)
+                self.assertEqual(self.client.post("/api/contacts", files=FILES, data={"name": "엄마"},
+                                                  headers=headers).status_code, 403)
+        self.assertIsNotNone(self.store.get_guest(self.guest.id))
+        self.assertEqual(self.client.cookies.get(GUEST_COOKIE), self.guest.id)
+        for headers in ({"Sec-Fetch-Site": "same-origin"}, {"Sec-Fetch-Site": "none"},
+                        {"Origin": "http://testserver"}, {}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.client.post("/api/guest", headers=headers).status_code, 200)
+        self.assertEqual(self.client.cookies.get(GUEST_COOKIE), self.guest.id)   # 같은 출처 POST 는 그대로
+        self.assertEqual(self.client.get("/api/guest", headers={"Sec-Fetch-Site": "cross-site"}).status_code, 200)
+
+    def test_empty_owner_matches_nothing(self):
+        self.add_session(server.manager, guest_id="")             # 주인 없는 세션이 있어도
+        self.assertIsNone(server.manager.get_session(SID, owner=""))
+        self.assertEqual(self.client_for(None).get(f"/api/session/{SID}").status_code, 404)   # 쿠키 없는 요청에 열리지 않는다
+
+    def test_stale_cookie_gets_a_new_guest(self):
+        client = self.client_for("f" * 32)                         # 형식은 맞지만 서버에 없는 게스트
+        self.assertEqual(client.get("/api/guest").status_code, 401)
+        client.post("/api/guest")
+        self.assertNotEqual(client.cookies.get(GUEST_COOKIE), "f" * 32)
+
+    def test_delete_removes_everything_and_clears_cookie(self):
+        self.add_session(server.manager)
+        r = self.client.delete("/api/guest")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(GUEST_COOKIE, r.headers["set-cookie"])
+        self.assertIsNone(self.store.get_guest(self.guest.id))
+        self.assertNotIn(SID, server.manager._sessions)
+
+    def test_contact_routes_require_guest(self):
+        client = self.client_for(None)
+        for method, path in (("get", "/api/contacts"), ("get", "/api/contacts/0123456789ab"),
+                             ("post", "/api/contacts/0123456789ab/call"), ("delete", "/api/contacts/0123456789ab")):
+            with self.subTest(path=path):
+                self.assertEqual(getattr(client, method)(path).status_code, 401)
+        self.assertEqual(client.post("/api/contacts", files=FILES, data={"name": "엄마"}).status_code, 401)
+
+
+class UploadLimitTests(TempDirCase):
     def setUp(self):
-        self.client = TestClient(server.app)
+        super().setUp()
         self.files = {"photo": ("a.jpg", b"x" * 20, "image/jpeg"), "audio": ("a.wav", b"y" * 5, "audio/wav")}
 
-    def test_oversized_photo_is_rejected_before_session(self):
+    def test_oversized_photo_is_rejected_before_contact(self):
         with mock.patch.object(server, "MAX_PHOTO_BYTES", 10), \
-                mock.patch.object(server.manager, "create_session") as create:
-            r = self.client.post("/api/session", files=self.files, data={"chat_history": "대화"})
+                mock.patch.object(server.manager, "create_contact") as create:
+            r = self.client.post("/api/contacts", files=self.files, data={"name": "엄마"})
         self.assertEqual(r.status_code, 413)
         self.assertIn("사진", r.json()["error"])
         create.assert_not_called()
 
-    def test_empty_audio_is_rejected(self):
-        files = dict(self.files, audio=("a.wav", b"", "audio/wav"))
-        with mock.patch.object(server.manager, "create_session") as create:
-            r = self.client.post("/api/session", files=files, data={"chat_history": "대화"})
-        self.assertEqual(r.status_code, 400)
+    def test_empty_audio_missing_name_long_name(self):
+        with mock.patch.object(server.manager, "create_contact") as create:
+            for data, files in (({"name": "엄마"}, dict(self.files, audio=("a.wav", b"", "audio/wav"))),
+                                ({"name": "  "}, self.files),
+                                ({"name": "가" * 31}, self.files)):
+                with self.subTest(data=data):
+                    self.assertEqual(self.client.post("/api/contacts", files=files, data=data).status_code, 400)
         create.assert_not_called()
 
     def test_content_length_guard(self):
-        with mock.patch.object(server, "MAX_SESSION_BODY", 100):
-            r = self.client.post("/api/session", files=self.files, data={"chat_history": "대" * 200})
+        with mock.patch.object(server, "MAX_UPLOAD_BODY", 100):
+            r = self.client.post("/api/contacts", files=self.files, data={"chat_history": "대" * 200})
         self.assertEqual(r.status_code, 413)
 
     def test_chunked_body_without_content_length_is_cut_off(self):
         # Content-Length 없는 청크 전송도 받은 바이트를 세어 413 (D23 리뷰 반영, LOG D24)
         import httpx
-        req = httpx.Request("POST", "http://t/api/session", files=self.files, data={"chat_history": "대" * 200})
+        req = httpx.Request("POST", "http://t/api/contacts", files=self.files, data={"chat_history": "대" * 200})
         body = req.read()
         chunks = [body[i:i + 64] for i in range(0, len(body), 64)]
-        with mock.patch.object(server, "MAX_SESSION_BODY", 100), \
-                mock.patch.object(server.manager, "create_session") as create:
-            r = self.client.post("/api/session", content=iter(chunks),
+        with mock.patch.object(server, "MAX_UPLOAD_BODY", 100), \
+                mock.patch.object(server.manager, "create_contact") as create:
+            r = self.client.post("/api/contacts", content=iter(chunks),
                                  headers={"content-type": req.headers["content-type"]})
         self.assertEqual(r.status_code, 413)
         self.assertIn("너무 커요", r.json()["error"])
@@ -139,99 +239,228 @@ class UploadLimitTests(unittest.TestCase):
 
 
 class WebSocketTests(TempDirCase):
-    def test_unknown_session_is_closed_with_4404(self):
-        from starlette.websockets import WebSocketDisconnect
-        mgr = SessionManager()
-        with mock.patch.object(server, "manager", mgr):
-            client = TestClient(server.app)
-            for sid in ("ffffffffffff", "NOT_A_SID"):  # 없는 세션 · 형식 위반
-                with self.subTest(sid=sid):
-                    with self.assertRaises(WebSocketDisconnect) as cm:
-                        with client.websocket_connect(f"/ws/{sid}") as ws:
-                            ws.receive_text()
-                    self.assertEqual(cm.exception.code, server.WS_CLOSE_NOT_FOUND)
+    def test_unknown_or_foreign_session_is_closed_with_4404(self):
+        self.add_session(server.manager)
+        other = self.client_for(self.store.create_guest().id)
+        for client, sid in ((self.client, "ffffffffffff"), (self.client, "NOT_A_SID"), (other, SID)):
+            with self.subTest(sid=sid):
+                with self.assertRaises(WebSocketDisconnect) as cm:
+                    with client.websocket_connect(f"/ws/{sid}") as ws:
+                        ws.receive_text()
+                self.assertEqual(cm.exception.code, server.WS_CLOSE_NOT_FOUND)
 
 
-class CreateSessionTests(TempDirCase):
-    """POST /api/session 은 바로 돌아오고, 분석 ∥ idle 준비 상태를 GET·WS 로 알린다 (LOG D24)."""
+class ContactFlowTests(TempDirCase):
+    """연락처 만들기 → 준비(말투 ∥ 대기 영상) → 걸기. 준비된 연락처는 다시 걸면 바로 ready (LOG D26)."""
 
-    FILES = {"photo": ("a.jpg", b"img", "image/jpeg"), "audio": ("a.wav", b"wav", "audio/wav")}
+    def setUp(self):
+        super().setUp()
+        self.idle_calls = 0
+        self.gate = threading.Event()
+        self.gate.set()
 
-    def tearDown(self):
-        server.manager._sessions.clear()
-
-    def _patches(self, idle):
         def save(data, dst, *a, **k):  # 입력 정규화(test_media 에서 검증)는 원본 저장으로 대체
             with open(dst, "wb") as f:
                 f.write(data)
-        return (mock.patch.object(session_manager, "SESSION_DIR", self.tmp),
-                mock.patch.object(session_manager, "prepare_source_image", side_effect=save),
-                mock.patch.object(session_manager, "prepare_reference_audio", side_effect=save),
-                mock.patch.object(session_manager, "resolve_persona",
-                                  return_value=PersonaResult("동적", {"speech_level": "반말"}, None, True)),
-                mock.patch.object(session_manager, "generate_idle_videos", side_effect=idle))
 
-    def _wait_state(self, client, sid, want, timeout=5.0):
+        for p in (mock.patch.object(session_manager, "prepare_source_image", side_effect=save),
+                  mock.patch.object(session_manager, "prepare_reference_audio", side_effect=save),
+                  mock.patch.object(session_manager, "resolve_persona",
+                                    return_value=PersonaResult("동적 프롬프트", {"speech_level": "반말"}, None, True)),
+                  mock.patch.object(session_manager, "generate_idle_videos", side_effect=self.fake_idle)):
+            p.start()
+            self.addCleanup(p.stop)
+        # 백그라운드 준비 작업을 모아 두었다가, 목을 풀기 전에 끝나기를 기다린다(진짜 Gemini·SadTalker 가 돌지 않게)
+        self.futures = []
+        for pool in (server.manager._io, server.manager._gpu):
+            def tracked(fn, *a, _submit=pool.submit, **k):
+                f = _submit(fn, *a, **k)
+                self.futures.append(f)
+                return f
+            pool.submit = tracked
+            self.addCleanup(delattr, pool, "submit")
+        self.addCleanup(lambda: concurrent.futures.wait(self.futures, timeout=10))
+
+    def fake_idle(self, src, out, count, on_video):
+        self.idle_calls += 1
+        self.gate.wait(5)
+        paths = []
+        for k in range(count):
+            path = os.path.join(out, f"idle_{k}.mp4")
+            with open(path, "wb") as f:
+                f.write(b"v")
+            paths.append(path)
+            on_video(k + 1)
+        return paths
+
+    def create(self, client=None, **data):
+        data.setdefault("name", "엄마")
+        data.setdefault("chat_history", "엄마: 밥은 먹었니")
+        r = (client or self.client).post("/api/contacts", files=FILES, data=data)
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["contact"]
+
+    def wait_contact(self, cid, want, timeout=5.0):
         end = time.time() + timeout
         while time.time() < end:
-            body = client.get(f"/api/session/{sid}").json()
+            body = self.client.get(f"/api/contacts/{cid}").json()["contact"]
             if body["state"] == want:
                 return body
             time.sleep(0.02)
-        self.fail(f"state {want} not reached: {body}")
+        self.fail(f"contact state {want} not reached: {body}")
 
-    def test_returns_immediately_then_becomes_ready_with_ws_updates(self):
-        gate = threading.Event()
-
-        def idle(src, out, count, on_video):
-            gate.wait(5)
-            for k in range(1, count + 1):
-                on_video(k)
-            return [os.path.join(out, f"idle_{k}.mp4") for k in range(count)]
-
-        a, b, c, d, e = self._patches(idle)
-        with a, b, c, d, e, TestClient(server.app) as client:
-            r = client.post("/api/session", files=self.FILES, data={"chat_history": "대화", "name": "엄마"})
-            self.assertEqual(r.status_code, 200)
+    def test_first_call_mirrors_preparation_then_recall_is_instant(self):
+        self.gate.clear()
+        with self.client as client:
+            contact = self.create(client)
+            self.assertEqual(contact["state"], "preparing")
+            self.assertNotIn("persona_fields", contact)
+            r = client.post(f"/api/contacts/{contact['id']}/call")
             sid = r.json()["session_id"]
-            self.assertEqual(r.json()["state"], "preparing")          # idle 이 막혀 있어도 응답은 온다
-            # 준비 중 메시지는 409
-            m = client.post("/api/message", json={"session_id": sid, "text": "안녕"})
-            self.assertEqual(m.status_code, 409)
+            self.assertEqual(r.json()["state"], "preparing")
+            self.assertEqual(client.post("/api/message", json={"session_id": sid, "text": "안녕"}).status_code, 409)
             with client.websocket_connect(f"/ws/{sid}") as ws:
-                gate.set()
+                self.gate.set()
                 seen = []
                 while not seen or seen[-1]["state"] != "ready":
                     seen.append(ws.receive_json())
-            body = self._wait_state(client, sid, "ready")
-        self.assertTrue(all(x["type"] == "session_state" for x in seen))
-        self.assertEqual(body["idle_done"], body["idle_total"])
-        self.assertTrue(body["persona_analyzed"])
-        self.assertNotIn("동적", str(body))                            # 페르소나 내용은 싣지 않는다
-        self.assertEqual(server.manager.get_session(sid).persona, "동적")
+            state = client.get(f"/api/session/{sid}").json()
+        self.assertEqual(state["contact_name"], "엄마")
+        self.assertTrue(state["persona_analyzed"])
+        self.assertNotIn("동적", json.dumps(state, ensure_ascii=False))           # 프롬프트는 싣지 않는다
+        self.assertEqual(server.manager.get_session(sid).persona, "동적 프롬프트")
+        ready = self.wait_contact(contact["id"], "ready")
+        self.assertEqual(ready["call_count"], 1)
 
-    def test_face_not_found_becomes_error_state(self):
-        def idle(*a, **k):
+        # 다시 걸기 — 업로드·분석·대기 영상 없이 바로 ready
+        r2 = self.client.post(f"/api/contacts/{contact['id']}/call")
+        self.assertEqual(r2.json()["state"], "ready")
+        self.assertEqual(self.idle_calls, 1)
+        idle = self.client.get(f"/api/idle/{r2.json()['session_id']}").json()["idle_videos"]
+        self.assertEqual(len(idle), 2)
+        self.assertEqual(self.client.get(idle[0]).content, b"v")
+
+        # 디스크에는 대화 원문·프롬프트가 없다(DR-6)
+        c = self.store.get_contact(self.guest.id, contact["id"])
+        with open(os.path.join(c.dir, "contact.json"), encoding="utf-8") as f:
+            on_disk = f.read()
+        self.assertNotIn("밥은", on_disk)
+        self.assertNotIn("동적 프롬프트", on_disk)
+        self.assertEqual(self.client.get(f"/api/contacts/{contact['id']}/photo").content, b"img")
+
+    def test_without_chat_history_uses_name_prompt(self):
+        contact = self.create(chat_history="")
+        self.wait_contact(contact["id"], "ready")
+        session_manager.resolve_persona.assert_not_called()
+        sid = self.client.post(f"/api/contacts/{contact['id']}/call").json()["session_id"]
+        self.assertIn("엄마", server.manager.get_session(sid).persona)
+
+    def test_limit_and_media_errors(self):
+        with mock.patch.object(guest_store, "MAX_CONTACTS_PER_GUEST", 1):
+            self.create()
+            r = self.client.post("/api/contacts", files=FILES, data={"name": "아빠"})
+        self.assertEqual(r.status_code, 409)
+
+        from media import MediaInputError
+        fresh = self.store.create_guest()
+        with mock.patch.object(session_manager, "prepare_reference_audio",
+                               side_effect=MediaInputError("목소리가 너무 짧아요.")):
+            r = self.client_for(fresh.id).post("/api/contacts", files=FILES, data={"name": "아빠"})
+        self.assertEqual((r.status_code, r.json()["error"]), (400, "목소리가 너무 짧아요."))
+        self.assertEqual(self.store.list_contacts(fresh.id), [])                 # 실패한 연락처는 남지 않는다
+        self.assertEqual(os.listdir(os.path.join(fresh.dir, "contacts")), [])
+
+    def test_other_guest_sees_nothing(self):
+        contact = self.create()
+        self.wait_contact(contact["id"], "ready")
+        sid = self.client.post(f"/api/contacts/{contact['id']}/call").json()["session_id"]
+        other = self.client_for(self.store.create_guest().id)
+        cid = contact["id"]
+        for method, path in (("get", f"/api/contacts/{cid}"), ("get", f"/api/contacts/{cid}/photo"),
+                             ("post", f"/api/contacts/{cid}/call"), ("delete", f"/api/contacts/{cid}"),
+                             ("get", f"/api/session/{sid}"), ("get", f"/api/idle/{sid}"),
+                             ("get", f"/api/history/{sid}"), ("get", f"/api/status/{sid}/abcdef12")):
+            with self.subTest(path=path):
+                self.assertEqual(getattr(other, method)(path).status_code, 404)
+        server.manager.get_session(sid).jobs["abcdef12"] = Job(job_id="abcdef12", status="processing")
+        self.assertEqual(self.client.get(f"/api/status/{sid}/abcdef12").status_code, 200)   # 주인에게는 있는 작업
+        self.assertEqual(other.post("/api/message", json={"session_id": sid, "text": "안녕"}).status_code, 404)
+        self.assertEqual(other.get("/api/contacts").json()["contacts"], [])
+
+    def test_failed_preparation_is_retried_on_next_call(self):
+        def broken(*a, **k):
+            self.idle_calls += 1
             raise FaceNotFoundError("사진에서 얼굴을 찾지 못했어요.")
 
-        a, b, c, d, e = self._patches(idle)
-        with a, b, c, d, e, TestClient(server.app) as client:
-            sid = client.post("/api/session", files=self.FILES, data={"chat_history": "대화"}).json()["session_id"]
-            body = self._wait_state(client, sid, "error")
-        self.assertIn("얼굴", body["error"])
+        with mock.patch.object(session_manager, "generate_idle_videos", side_effect=broken):
+            contact = self.create()
+            body = self.wait_contact(contact["id"], "error")
+            self.assertIn("얼굴", body["error"])
+            sid = self.client.post(f"/api/contacts/{contact['id']}/call").json()["session_id"]
+            end = time.time() + 5
+            while server.manager.get_session(sid).state != "error" and time.time() < end:
+                time.sleep(0.02)
+        self.assertEqual(self.idle_calls, 2)                       # 다시 걸면 대기 영상부터 다시 준비
+        self.assertIn("얼굴", self.client.get(f"/api/session/{sid}").json()["error"])
 
-    def test_unknown_session_state_is_404(self):
-        self.assertEqual(TestClient(server.app).get("/api/session/ffffffffffff").status_code, 404)
+    def test_sadtalker_error_text_is_not_shown(self):
+        with mock.patch.object(session_manager, "generate_idle_videos",
+                               side_effect=AvatarError("SadTalker 실행 중 오류 발생:\nC:\\secret\\path")):
+            contact = self.create()
+            body = self.wait_contact(contact["id"], "error")
+        self.assertEqual(body["error"], session_manager._GENERIC_PREP_ERROR)   # 경로·로그는 화면·디스크에 없다
+
+    def test_success_without_files_is_an_error_not_stuck(self):
+        with mock.patch.object(session_manager, "generate_idle_videos", return_value=[]):
+            contact = self.create()
+            body = self.wait_contact(contact["id"], "error")
+        self.assertEqual(body["error"], session_manager._GENERIC_PREP_ERROR)
+
+    def test_call_racing_contact_delete_is_refused(self):
+        contact = self.create()
+        self.wait_contact(contact["id"], "ready")
+        c = self.store.get_contact(self.guest.id, contact["id"])
+        server.manager.delete_contact(self.guest.id, contact["id"])
+        with mock.patch.object(self.store, "get_contact", return_value=c):   # 지우기 전에 읽어 둔 연락처로 걸기
+            with self.assertRaises(session_manager.ContactNotFound):
+                server.manager.start_call(self.guest.id, contact["id"])
+        self.assertEqual([s for s in server.manager._sessions.values() if s.contact_id == contact["id"]], [])
+
+    def test_upload_racing_delete_all_does_not_resurrect(self):
+        def save_then_wipe(data, dst, *a, **k):   # 사진을 쓰는 동안 다른 탭에서 "모든 데이터 지우기"
+            server.manager.delete_guest(self.guest.id)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as f:
+                f.write(data)
+
+        with mock.patch.object(session_manager, "prepare_source_image", side_effect=save_then_wipe):
+            r = self.client.post("/api/contacts", files=FILES, data={"name": "엄마"})
+        self.assertEqual(r.status_code, 401)
+        self.assertFalse(os.path.exists(self.guest.dir))
+        self.assertEqual(self.idle_calls, 0)                      # 준비를 시작하지 않았다
+
+    def test_upload_racing_delete_all_without_folder_is_401(self):
+        def wipe_then_fail(data, dst, *a, **k):   # 진짜 정규화처럼 폴더를 만들지 않고 쓰다가 실패
+            server.manager.delete_guest(self.guest.id)
+            raise FileNotFoundError(dst)
+
+        with mock.patch.object(session_manager, "prepare_source_image", side_effect=wipe_then_fail):
+            r = self.client.post("/api/contacts", files=FILES, data={"name": "엄마"})
+        self.assertEqual(r.status_code, 401)
+        self.assertFalse(os.path.exists(self.guest.dir))
+
+    def test_delete_contact_drops_its_sessions(self):
+        contact = self.create()
+        self.wait_contact(contact["id"], "ready")
+        sid = self.client.post(f"/api/contacts/{contact['id']}/call").json()["session_id"]
+        c = self.store.get_contact(self.guest.id, contact["id"])
+        self.assertEqual(self.client.delete(f"/api/contacts/{contact['id']}").status_code, 200)
+        self.assertFalse(os.path.exists(c.dir))
+        self.assertEqual(self.client.get(f"/api/session/{sid}").status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/contacts/{contact['id']}").status_code, 404)
 
 
 class MessageTests(TempDirCase):
-    def setUp(self):
-        super().setUp()
-        self.client = TestClient(server.app)
-
-    def tearDown(self):
-        server.manager._sessions.pop(SID, None)
-
     def test_validation(self):
         self.add_session(server.manager)
         cases = [
@@ -260,7 +489,7 @@ class MessageTests(TempDirCase):
 
         session = self.add_session(server.manager)
         with mock.patch.object(session_manager, "run_turn", side_effect=fake_run_turn), \
-                TestClient(server.app) as client, client.websocket_connect(f"/ws/{SID}") as ws:
+                self.client as client, client.websocket_connect(f"/ws/{SID}") as ws:
             r = client.post("/api/message", json={"session_id": SID, "text": " 안녕 "})
             self.assertEqual(r.status_code, 200)
             job_id = r.json()["job_id"]
@@ -269,9 +498,7 @@ class MessageTests(TempDirCase):
         self.assertEqual([m.get("stage") for m in msgs[:3]], [STAGE_LLM, STAGE_TTS, STAGE_VIDEO])
         self.assertEqual(msgs[1]["response_text"], "반가워")              # TTS 단계에서 텍스트 선표시
         msg = msgs[3]
-        self.assertEqual(msg["type"], "job_complete")
-        self.assertEqual(msg["job_id"], job_id)
-        self.assertEqual(msg["status"], "done")
+        self.assertEqual((msg["job_id"], msg["status"]), (job_id, "done"))
         self.assertEqual(msg["video_url"], f"/media/{SID}/response_{job_id}.mp4")
         self.assertEqual(stages, [STAGE_LLM, STAGE_TTS, STAGE_VIDEO])
         self.assertEqual(session.conversation_history,
@@ -279,12 +506,11 @@ class MessageTests(TempDirCase):
 
     def test_unexpected_error_is_generic(self):
         session = self.add_session(server.manager)
-        mgr = server.manager
         job = Job(job_id="j1")
         session.jobs["j1"] = job
         with mock.patch.object(session_manager, "run_turn", side_effect=RuntimeError("C:\\secret\\path")), \
                 self.assertLogs("session_manager", "ERROR"):
-            mgr._run_pipeline(session, job)
+            server.manager._run_pipeline(session, job)
         self.assertEqual(job.status, "error")
         self.assertNotIn("secret", job.error)
 
@@ -303,14 +529,13 @@ class MessageTests(TempDirCase):
                 mock.patch.object(mgr._gpu, "submit", side_effect=lambda fn, *a: fn(*a)):
             job_id = mgr.submit_message(SID, "다시 보낼 말")
         job = session.jobs[job_id]
-        self.assertEqual(job.status, "error")
-        self.assertEqual(job.error, "음성 합성 실패")
+        self.assertEqual((job.status, job.error), ("error", "음성 합성 실패"))
         self.assertEqual(session.conversation_history, [earlier])    # 이 턴의 user·assistant 만 제거
 
 
 class CleanupTests(TempDirCase):
     def test_ttl_uses_last_active_and_spares_active_jobs(self):
-        mgr = SessionManager()
+        mgr = SessionManager(store=self.store)
         now = time.time()
         old_idle = self.add_session(mgr, "aaaaaaaaaaaa", created_at=now - 9000, last_active=now - 4000)
         old_busy = self.add_session(mgr, "bbbbbbbbbbbb", created_at=now - 9000, last_active=now - 4000)
@@ -325,11 +550,24 @@ class CleanupTests(TempDirCase):
         self.assertIn("cccccccccccc", mgr._sessions)    # 생성은 오래됐어도 방금 활동
         self.assertTrue(os.path.exists(long_call.session_dir))
 
-    def test_get_session_touches(self):
-        mgr = SessionManager()
+    def test_get_session_touches_and_checks_owner(self):
+        mgr = SessionManager(store=self.store)
         s = self.add_session(mgr, last_active=0.0)
-        mgr.get_session(SID)
+        self.assertIsNone(mgr.get_session(SID, owner="x" * 32))
+        self.assertEqual(s.last_active, 0.0)                 # 남의 조회는 활동이 아니다
+        mgr.get_session(SID, owner=self.guest.id)
         self.assertGreater(s.last_active, 0.0)
+
+    def test_expired_guests_are_removed_unless_in_a_call(self):
+        mgr = SessionManager(store=self.store)
+        busy = self.store.create_guest()
+        self.add_session(mgr, guest_id=busy.id)
+        later = time.time() + 10_000
+        removed = mgr.cleanup_guests(ttl=100, now=later)
+        self.assertIn(self.guest.id, removed)
+        self.assertNotIn(busy.id, removed)
+        self.assertIsNone(self.store.get_guest(self.guest.id))
+        self.assertIsNotNone(self.store.get_guest(busy.id))
 
 
 if __name__ == "__main__":

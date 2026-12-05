@@ -15,6 +15,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useNavigate, useParams } from 'react-router-dom';
 import * as api from '@/lib/api';
 import { getSpeechSupport } from '@/lib/speech';
+import { clock, spokenDuration } from '@/lib/format';
 import { useToast } from '@/components/Toast';
 import VideoStage, { type VideoStageHandle } from '@/components/VideoStage';
 import ChatLog, { type ChatMessage } from '@/components/ChatLog';
@@ -240,6 +241,16 @@ export default function CallPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, ready]);
 
+  // 통화 시간 — 연결(ready)된 순간부터 센다. 끊을 때 "통화를 마쳤어요 · 3분 12초" 로 알린다(LOG D26).
+  const connectedAtRef = useRef<number | null>(null);
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!ready) return;
+    connectedAtRef.current = Date.now();
+    const id = setInterval(() => setElapsed(Math.floor((Date.now() - (connectedAtRef.current ?? Date.now())) / 1000)), 1000);
+    return () => clearInterval(id);
+  }, [ready]);
+
   // 세션이 없으면 WS 재연결을 멈춘다.
   useEffect(() => {
     if (prep.phase === 'missing' || prep.phase === 'error') socket.close(); // keepalive 가 끝난 세션을 살려 두지 않게
@@ -264,8 +275,10 @@ export default function CallPage() {
     voice.stop();
     jobs.close();
     socket.close();
+    const startedAt = connectedAtRef.current;
+    if (startedAt !== null) pushToast(`통화를 마쳤어요 · ${spokenDuration(Math.floor((Date.now() - startedAt) / 1000))}`, 'info');
     navigate('/');
-  }, [audio, voice, jobs, socket, navigate]);
+  }, [audio, voice, jobs, socket, navigate, pushToast]);
 
   const handleEndCall = useCallback(() => {
     if (!confirmEnd) {
@@ -280,7 +293,14 @@ export default function CallPage() {
   }
 
   return (
-    <section className="flex flex-col h-[calc(100dvh-3.5rem)] max-w-lg mx-auto w-full">
+    <section className="flex flex-col h-dvh max-w-lg mx-auto w-full">
+      {/* 상단 — 누구와 · 통화 시간 (영상통화 앱의 통화 중 표시) */}
+      <div className="flex items-center justify-between gap-3 px-4 h-12 flex-shrink-0 bg-slate-900 text-white">
+        <span className="text-lg font-semibold truncate">{prep.info?.contact_name || '영상통화'}</span>
+        <span className="text-lg tabular-nums text-white/80" aria-label={`통화 시간 ${spokenDuration(elapsed)}`}>
+          {clock(elapsed)}
+        </span>
+      </div>
       <VideoStage
         ref={stageRef}
         loading={loading}
@@ -317,7 +337,7 @@ export default function CallPage() {
           type="button"
           onClick={handleEndCall}
           aria-label={confirmEnd ? '한 번 더 누르면 통화가 끝나요' : '통화 종료'}
-          className={`w-full min-h-12 py-3.5 rounded-full text-white font-semibold text-base transition-colors ${
+          className={`w-full min-h-14 rounded-full text-white font-semibold text-lg transition-colors ${
             confirmEnd ? 'bg-red-700 animate-pulse' : 'bg-red-500 hover:bg-red-600'
           }`}
         >

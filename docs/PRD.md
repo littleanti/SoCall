@@ -11,7 +11,7 @@
 | `TRD.md` | 아키텍처·모듈 계약·구성값 | 정정(현재 상태) |
 | `PLAN.md` | 마일스톤(`M*`)·작업 항목 | 정정 + 체크 |
 | `LOG.md` | 변경 이력(`Dn`) | 추가(append) |
-| `WIREFRAMES.md` | 화면 설계(SetupPage·CallPage) | 보조 |
+| `WIREFRAMES.md` | 화면 설계(시작·홈·만들기·프로필·설정·통화) + UX 조사 | 보조 |
 | `PERSONA.md` | 페르소나 분석 상세(§4.8의 단일 참조) | 보조 |
 | `RUNBOOK.md` | live 수동 검증 절차 | 보조 |
 | `VOICE_TROUBLESHOOTING.md` | 음성 인식 장애 트리아지 | 보조 |
@@ -29,7 +29,7 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 ### Goals
 - G1. 사용자는 키를 다루지 않는다 — 서버가 `backend/.env`의 Gemini API 키 풀로 LLM을 호출한다(LOG D22).
 - G2. 한 키가 한도 초과(429)·타임아웃·서버 오류를 내면 **다음 키로 자동 로테이션**해 통화가 끊기지 않게 한다. 인증 오류 키는 제외한다.
-- G3. 모바일 우선 React + Vite + Tailwind SPA로 설정 → 통화 2화면을 제공한다.
+- G3. 모바일 우선 React + Vite + Tailwind SPA로 시작(게스트) → 홈(연락처) → 만들기·프로필·설정 → 통화 화면을 제공한다(§4.9, LOG D26).
 - G4. 한 턴(LLM→TTS→SadTalker)은 GPU 직렬 큐의 단일 작업이며, REST·WebSocket으로 결과를 받는다.
 - G5. 모든 키 소진·망 단절·차단 같은 오류를 사용자 친화 메시지로 바꾼다(스택트레이스 비노출).
 - G6. 빌드된 React `dist/`를 FastAPI가 같은 출처로 서빙한다(CORS 불필요).
@@ -37,7 +37,7 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - G8. 대화 내역에서 상대방의 실제 말투(어미·자주 쓰는 표현·문장 길이)를 분석해 통화 응답에 반영한다(§4.8). 분석은 부가가치일 뿐, 실패해도 통화 시작을 막지 않는다.
 
 ### Non-Goals
-- N1. 사용자 계정·로그인·클라우드 동기화(세션은 익명·휘발성).
+- N1. 가입·로그인·기기 간 동기화. 대신 이 브라우저에 묶인 **게스트 계정** 하나만 둔다(httpOnly 쿠키, 30일 미사용 시 삭제 — §4.9, LOG D26).
 - N2. 여러 LLM 공급자 지원 — Gemini 하나만 쓴다(Ollama 폴백·사용자 키 입력은 D22에서 제거).
 - N3. 수평 확장·다중 워커·로드밸런서(단일 GPU·단일 인스턴스·in-memory 세션을 설계 제약으로 수용).
 - N4. 브라우저에서 LLM 직접 호출(파이프라인 원자성을 깨므로 배제).
@@ -53,10 +53,10 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 > 각 항목 끝의 *구현*은 현재 코드 위치다.
 
 ### 4.1 세션 & 입력
-- FR-1. 인물 사진(jpg/png)·목소리 샘플(wav·mp3·m4a 등 `audio/*`)·대화 내역(텍스트)을 올려 세션을 만든다. 서버가 사진(EXIF 회전·긴 변 1024·짝수 해상도)과 목소리(무음 제거·음량 정규화·최대 30초)를 정규화해 저장하고, 말소리가 3초 미만이거나 읽을 수 없는 파일이면 바로 400으로 알려 준다(§D25). 사진 15MB·목소리 30MB를 넘거나 빈 파일이면 이유를 알려 준다(413/400 — 청크 전송 포함, 업로드 전 클라이언트도 같은 한도로 확인). 업로드가 끝나면 **바로 통화 화면으로 들어가고**(응답 ~0.1초) 준비는 백그라운드로 진행된다(§D24). SetupPage는 사진(정면·밝은 곳)·목소리(조용한 곳, 혼자 10초 이상) 가이드를 보여 준다. *구현: `server.py` `POST /api/session`, `SetupPage.tsx`*
-- FR-2. 세션 생성 직후 페르소나 분석과 idle 영상 N개(`IDLE_VIDEO_COUNT=3`) 생성을 병렬로 돌리고, 끝날 때까지 "전화 거는 중..." 화면(사진·펄스·단계 문구 "얼굴을 준비하고 있어요 (k/N)"·경과 시간)을 보여 준다. 준비가 끝나면 idle 영상으로 넘어간다. 사진에서 얼굴을 찾지 못하는 등 준비가 실패하면 같은 화면에서 사유와 "처음으로"를 보여 준다(동기 422 → `state=error`, §D24). 준비 중에는 메시지를 받지 않는다(409). *구현: `session_manager.create_session` → `_prepare_persona`(I/O 풀)·`_prepare_idle`(GPU 큐), `CallStatusScreen`, `hooks/useSessionPrep`*
+- FR-1. 인물 사진(jpg/png)·목소리 샘플(wav·mp3·m4a 등 `audio/*`)·대화 내역(텍스트, 선택)·이름으로 **연락처**를 만든다(§4.9 FR-40). 서버가 사진(EXIF 회전·긴 변 1024·짝수 해상도)과 목소리(무음 제거·음량 정규화·최대 30초)를 정규화해 연락처 폴더에 저장하고, 말소리가 3초 미만이거나 읽을 수 없는 파일이면 바로 400으로 알려 준다(§D25). 사진 15MB·목소리 30MB를 넘거나 빈 파일이면 이유를 알려 준다(413/400 — 청크 전송 포함, 업로드 전 클라이언트도 같은 한도로 확인). 저장 직후 첫 통화를 걸어 **바로 발신 화면으로 들어가고** 준비는 백그라운드로 진행된다(§D24·D26). 마법사는 사진(정면·밝은 곳)·목소리(조용한 곳, 혼자 10초 이상) 가이드를 보여 준다. *구현: `server.py` `POST /api/contacts`·`POST /api/contacts/{cid}/call`, `NewContactPage.tsx`* (D26에서 1회성 `POST /api/session` 폐지)
+- FR-2. 연락처를 만들면 페르소나 분석과 idle 영상 N개(`IDLE_VIDEO_COUNT=2`) 생성을 병렬로 돌린다(연락처당 한 번 — FR-41). 준비 중인 연락처에 건 통화는 "○○에게 전화 거는 중..." 화면(사진·펄스·단계 문구 "얼굴을 준비하고 있어요 (k/N)"·경과 시간·끊기)에서 연락처 진행을 그대로 비추고, 끝나면 idle 영상으로 넘어간다. 사진에서 얼굴을 찾지 못하는 등 준비가 실패하면 같은 화면에서 사유와 "홈으로"를 보여 주고, 그 연락처에 다시 걸면 다시 준비한다. 준비 중에는 메시지를 받지 않는다(409). *구현: `session_manager.create_contact` → `_prepare_persona`(I/O 풀)·`_prepare_idle`(GPU 큐), `start_call`, `CallStatusScreen`, `hooks/useSessionPrep`*
 - FR-3. 대화 내역으로 통화용 시스템 프롬프트(페르소나)를 만든다 — 분석 성공 시 동적 프롬프트(FR-34), 실패 시 정적 프롬프트(FR-35). *구현: `persona.resolve_persona` → `build_call_persona_prompt` / `build_persona`*
-- FR-4. 시작 화면에 키 입력란을 두지 않는다. 대신 "대화 내역·메시지가 Google Gemini로 전송됨"을 고지한다(DR-1). *구현: `SetupPage.tsx` 고지 문구* (D22에서 BYOK 입력 제거)
+- FR-4. 어떤 화면에도 키 입력란을 두지 않는다. 대신 "대화 내역·메시지가 Google Gemini로 전송됨"을 고지한다(DR-1). *구현: `NewContactPage.tsx` 4단계·`SettingsPage.tsx` 고지 문구* (D22에서 BYOK 입력 제거)
 
 ### 4.2 LLM 응답
 - FR-5. 사용자 메시지에 대해 페르소나와 최근 대화(최대 10턴)를 문맥으로 응답을 만든다. *구현: `pipeline.generate_response`*
@@ -78,14 +78,14 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - FR-17. 통화 상태머신은 useRef 기반 React로 구현하고, WS·타이머·blob URL·오디오·인식기를 정리한다(StrictMode 이중 마운트 안전). *구현: 각 훅·`VideoStage`의 cleanup (D23에서 단일 effect를 조각별로 분리)*
 
 ### 4.5 모바일 React UI
-- FR-18. 화면은 라우트 2개 — `/`(SetupPage), `/call/:sessionId`(CallPage). *구현: `App.tsx`*
+- FR-18. 화면은 라우트 6개 — `/welcome`(WelcomePage), `/`(HomePage), `/contacts/new`(NewContactPage), `/contacts/:contactId`(ContactPage), `/settings`(SettingsPage), `/call/:sessionId`(CallPage). 그 밖의 주소는 홈으로. 전역 헤더 없이 화면마다 머리말(뒤로·제목)을 둔다. *구현: `App.tsx`, `components/PageHeader.tsx`* (D26에서 2개 → 6개)
 - FR-19. persora풍 Tailwind 모바일 프리미티브(sticky 헤더, max-w 컨테이너, rounded-2xl 카드, 파일 드롭존, 3-dot 로딩, Toast). *구현: `index.css`, `tailwind.config.js`, `components/Toast.tsx`*
-- FR-20. 키 입력 게이트·온보딩 모달이 없다 — 사진·목소리·대화만 올리면 통화를 시작한다. *구현: `SetupPage.tsx`*
-- FR-21. 하단 탭 네비게이션은 쓰지 않는다(2화면 선형 흐름). *구현: `App.tsx`*
+- FR-20. 키 입력 게이트·온보딩 모달이 없다. 유일한 관문은 게스트 게이트 — 게스트 쿠키가 없으면 `/welcome`, 있으면 `/welcome` 대신 홈(서버에 닿지 못하면 "다시 시도" 화면). *구현: `App.tsx`, `hooks/useGuest.tsx`*
+- FR-21. 하단 탭 네비게이션은 쓰지 않는다 — 홈이 허브이고 나머지는 홈에서 한 단계(설정·프로필·만들기·통화). 어르신에게 탭 전환은 길을 잃게 한다(`WIREFRAMES.md` P3). *구현: `App.tsx`*
 
 ### 4.6 상태 표시 & 안내
 - FR-22. (D22에서 폐지) LLM 제공자 뱃지 — 제공자가 Gemini 하나라 표시하지 않는다.
-- FR-23. 시작 화면에 데이터 전송·보관 고지를 표시한다(대화는 Gemini로 전송, 사진·목소리는 서버에서만 처리, 1시간 뒤 삭제). *구현: `SetupPage.tsx`*
+- FR-23. 데이터 전송·보관을 고지한다 — 대화와 통화 메시지는 Gemini로 전송, 사진·목소리·말투 요약은 게스트 계정에 보관, 대화 원문은 저장 안 함, 30일 미사용 시 삭제. 시작 화면에는 30일 삭제를 짧게 알린다. *구현: `NewContactPage.tsx` 4단계, `SettingsPage.tsx` "내 데이터", `WelcomePage.tsx`*
 
 ### 4.7 음성 대화 모드
 > STT는 **브라우저 Web Speech API**(결정 A, 2026-06-10). 인식 텍스트만 기존 `/api/message`로 보내므로 백엔드 변경이 없다. 상세 계약은 TRD §11, 장애 대응은 `VOICE_TROUBLESHOOTING.md`.
@@ -99,31 +99,43 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 ### 4.8 대화 내역 기반 페르소나 분석
 > 상세 단일 참조: `PERSONA.md`. 계약: TRD §12.
 
-- FR-29. 대화 내역은 textarea 붙여넣기 또는 `.txt` 첨부로 넣는다(카카오톡 export 머리말 자동 정리, 말미 6000자). *구현: `SetupPage`, `lib/chatFile.ts`*
-- FR-30. 상대방 이름(`name`, 필수)과 나의 이름(`my_name`, 선택)을 받는다. `name`=아바타가 연기할 인물, `my_name`=노인 사용자(호칭). *구현: `SetupPage`, `/api/session`*
+- FR-29. 대화 내역은 textarea 붙여넣기 또는 `.txt` 첨부로 넣는다(카카오톡 export 머리말 자동 정리, 말미 6000자). *구현: `NewContactPage` 4단계, `lib/chatFile.ts`*
+- FR-30. 상대방 이름(`name`, 필수)과 나의 이름(`my_name`, 선택)을 받는다. `name`=아바타가 연기할 인물, `my_name`=노인 사용자(호칭). *구현: `NewContactPage` 1단계, `POST /api/contacts`*
 - FR-31. 대화에서 상대방(과 선택적으로 사용자)의 페르소나 11개 필드(persora `PERSONA_FIELDS`)를 분석한다 — 특히 경어 수준·어미와 문장 길이. *구현: `persona.analyze_persona`*
 - FR-32. 분석은 같은 Gemini 키 풀로 무상태 1-shot 호출한다(JSON 모드 `responseMimeType=application/json` + JSON 강제 system 프롬프트). *구현: `persona.analyze_persona` → `llm.GeminiClient.generate(json_mode=True)`*
 - FR-33. `my_name`이 있으면 이중 분석(`{other_persona, my_persona}`), 없으면 단일 분석(평면). *구현: `build_persona_analysis_prompt`*
 - FR-34. 분석 결과로 통화 프롬프트를 만든다(말투 요약 + 2문장 이내·따뜻함·TTS 친화(이모지·괄호 금지)·`my_name` 호명·AI 비공개·지어내기 금지). *구현: `build_call_persona_prompt`*
 - FR-35. 분석 실패·JSON 파싱 실패·최소 유효성 미달이면 정적 `build_persona`로 폴백하고, 세션 준비는 분석 때문에 실패하지 않는다(정적 페르소나로 먼저 등록해 두고 분석 결과로 교체, §D24; 얼굴 미검출·업로드 오류는 FR-1/FR-2). *구현: `persona.resolve_persona`, `session_manager._prepare_persona`*
 - FR-36. `<think>` 블록·코드펜스·설명이 섞인 출력에서도 JSON을 추출한다. *구현: `persona.extract_json`*
-- FR-37. `/api/session` 응답에는 분석 메타(`persona_analyzed`)만 싣는다 — 페르소나 요약·어휘 인용·대화 원문은 싣지 않는다. *구현: `server.py`*
+- FR-37. 세션·연락처 응답에는 분석 메타(`persona_analyzed`)만 싣는다 — 페르소나 요약·어휘 인용·대화 원문은 싣지 않는다. *구현: `server.py`*
+
+### 4.9 게스트 계정 · 연락처 · 홈 화면 (LOG D26)
+> 화면 설계·근거 조사: `WIREFRAMES.md`. 계약: TRD §13. 가입·로그인은 두지 않는다 — **게스트 계정 하나**로만 쓴다.
+
+- FR-38. 처음 들어오면 시작 화면(`/welcome`)에서 "게스트로 시작하기" 하나로 게스트 계정을 만든다. 계정은 이 브라우저의 httpOnly 쿠키로 식별하고, 쿠키가 없으면 어떤 주소로 들어와도 시작 화면으로 보낸다. 다른 사이트가 보낸 쓰기 요청(게스트 만들기·삭제·연락처 만들기 등)은 받지 않는다 — 내 게스트 쿠키가 남의 사이트에서 덮어써지지 않게(403, 독립 리뷰 반영 — LOG D26).
+- FR-39. 홈(`/`)은 내가 만든 연락처 목록이다 — 사진·이름·마지막 통화·통화 횟수, 카드마다 바로 거는 영상통화 버튼, "새 연락처 만들기". 준비 중·준비 실패 상태를 카드에 보인다. 연락처가 없으면 3단계 안내와 "첫 연락처 만들기".
+- FR-40. 새 연락처는 4단계 마법사(이름 → 사진 → 목소리 → 대화 내역(선택))로 만들고, 마지막 "저장하고 전화 걸기"로 저장과 첫 통화를 한 번에 한다. 서버 검증 오류는 해당 단계로 돌아가 보여 준다. 게스트당 20명까지.
+- FR-41. 연락처의 말투 분석과 대기 영상은 만들 때 **한 번만** 준비해 보관한다. 준비된 연락처에 다시 걸면 업로드·분석·대기 영상 생성 없이 바로 통화가 시작된다(실측: 탭 → 대기 영상 재생 0.06초, 첫 준비 약 25초 — LOG D26). 준비가 실패한 연락처에 걸면 다시 준비한다.
+- FR-42. 연락처 프로필(`/contacts/:id`) — 큰 사진·이름·통화 기록 요약·말투 분석 여부, 영상통화 걸기, 연락처 삭제(2단계 확인).
+- FR-43. 설정(`/settings`) — 글자 크기 3단계(보통·크게·아주 크게, 즉시 적용·브라우저 저장), 게스트 정보(시작일·연락처 수·이 브라우저에서만 보임), 데이터 안내, 모든 데이터 지우기(2단계 확인 → 시작 화면).
+- FR-44. 통화 화면은 화면 전체를 쓰고 상단에 상대 이름·통화 시간을 보인다. 끝내면 홈으로 돌아가 "통화를 마쳤어요 · m분 s초"를 알린다. 발신 화면은 "○○에게 전화 거는 중..."과 끊기 버튼(준비는 계속)을 보인다.
+- FR-45. 통화 세션은 만든 게스트만 볼 수 있다 — 다른 게스트(또는 쿠키 없음)의 세션 조회·메시지·미디어·WS는 404(WS 4404).
 
 ## 5. 데이터 & 프라이버시 (DR)
 
 > 사망한 가족의 대화 원문은 **극히 민감한 개인정보**다. LLM이 외부(Google Gemini)라서 대화가 서버를 거쳐 Google로 나간다.
 
-- DR-1. 대화 내역(분석용)과 통화 메시지·최근 대화는 서버를 거쳐 Google Gemini API로 전송된다 — 시작 화면에 고지한다(FR-23).
+- DR-1. 대화 내역(분석용)과 통화 메시지·최근 대화는 서버를 거쳐 Google Gemini API로 전송된다 — 연락처 만들기·설정에서 고지한다(FR-23).
 - DR-2. (D22에서 폐지) "키 미입력 시 완전 로컬" 선택지 — Ollama 제거로 없어졌다. 사진·목소리·생성 영상은 여전히 서버 밖으로 나가지 않는다.
 - DR-3. Gemini 키는 서버 `backend/.env`(gitignore)에만 둔다 — 브라우저로 보내지 않고, 로그·API 응답·`job.error`에 남기지 않는다(로그는 키 순번 `#n`만). 키는 URL이 아닌 헤더로 보낸다.
-- DR-4. 세션 TTL(3600s)이 지나면 세션 메모리와 디스크 파일을 지운다.
-- DR-5. 업로드 미디어와 생성 결과는 세션 디렉터리에 저장되고 TTL 정리된다.
-- DR-6. 대화 원문·분석 페르소나 JSON·LLM 원문은 in-memory `Session`에만 둔다(디스크·로그·응답 비노출).
+- DR-4. 통화 세션(응답 영상·음성·대화 기록)은 TTL(3600s)이 지나면 메모리와 디스크에서 지운다. 게스트 계정과 연락처는 30일(`GUEST_TTL_S`) 동안 쓰지 않으면 지운다(통화 중인 게스트는 보류). 설정의 "모든 데이터 지우기"·연락처 삭제는 즉시 지우고 열린 통화도 끊는다(§D26).
+- DR-5. 연락처(정리한 사진·목소리, 이름·나의 이름, 말투 분석 필드, 대기 영상)는 게스트 폴더 `output/guests/<gid>/contacts/<cid>/`에 보관한다. 통화마다 생기는 응답 미디어는 세션 디렉터리에 두고 TTL 정리한다.
+- DR-6. 대화 원문·원문이 들어간 정적 폴백 프롬프트·LLM 원문은 메모리에만 둔다(디스크·로그·응답 비노출). 디스크의 `contact.json`에는 말투 분석 필드만 있고, API 응답에는 그것도 싣지 않는다(`persona_analyzed` bool만).
 - DR-7. 분석 오류 메시지·로그에 키·프롬프트·대화·응답을 넣지 않는다. 관찰 로그는 `persona_analyzed`(bool)만.
-- DR-8. `name`/`my_name`은 in-memory 필드로만 두고 프롬프트 구성·호칭 외에 쓰지 않는다.
+- DR-8. `name`/`my_name`은 연락처 표시·프롬프트 구성·호칭 외에 쓰지 않는다. 게스트 데이터는 그 게스트의 쿠키로만 열린다(FR-45).
 
 ## 6. 비기능 요구사항 (NFR)
-- NFR-1. 모바일 우선, persora와 같은 계열의 React + Tailwind 디자인 토큰. 어르신 접근성: 통화 화면 본문 16px 이상, 입력·버튼 터치 영역 48px 이상, 통화 종료는 2단계 확인(3초 안에 한 번 더, §D24).
+- NFR-1. 모바일 우선, persora와 같은 계열의 React + Tailwind 디자인 토큰. 어르신 접근성: 본문 18px(`text-lg`), 주 버튼 높이 56px 이상·그 밖의 터치 영역 48px 이상, 아이콘에는 글자 라벨, 글자 크기 3단계(100·112.5·125%), 되돌릴 수 없는 일(통화 종료·연락처 삭제·모두 지우기)은 2단계 확인(3초 안에 한 번 더, 브라우저 confirm 대화상자 없음 — §D24·D26).
 - NFR-2. 단일 인스턴스(단일 GPU, in-memory 세션·WS)를 전제로 한다.
 - NFR-3. 키·대화·프롬프트를 콘솔·서버 로그에 남기지 않는다(음성 인식 로그는 오류 코드만).
 - NFR-4. 핀 고정 스택(`numpy<2.0.0`, `transformers==4.36.2`)을 깨지 않는다 — LLM은 `requests`로 REST를 직접 호출해 LangChain 계열 의존성을 두지 않는다(D22).
@@ -152,7 +164,8 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - R6. (medium) StrictMode 이중 마운트 → idempotent WS + 단일 cleanup(FR-17).
 - R7. (medium) SPA catch-all이 API를 가로챔 → `/api`·`/media`·`/ws`를 먼저 등록(TRD §6).
 - R8. (medium) Gemini API 변경 → REST 계약(`generateContent`, `thinkingConfig`, `responseMimeType`)을 live 스모크로 확인(D22).
-- R9. (low) 프로세스 재시작 시 세션 유실 → 시작 화면에서 다시 만든다.
+- R9. (low) 프로세스 재시작 시 통화 세션 유실 → 연락처는 디스크에 남으므로 홈에서 다시 걸면 된다. 준비 중이던 연락처는 재시작 때 "준비가 중단됐어요"로 바뀌고 다시 걸면 다시 준비한다(§D26).
+- R11. (medium) 누구나 게스트를 만들 수 있어 디스크를 채울 수 있다 → 게스트당 연락처 20명, 업로드 크기 상한, 30일 미사용 삭제로 줄인다. 단일 인스턴스·신뢰 네트워크 전제(NFR-2)의 잔여 위험으로 수용 — 공개 배포 시 게스트 생성 속도 제한이 필요하다(§D26).
 - R10. (medium) STT 플랫폼 편차·프라이버시 → 미지원 감지 폴백, 브라우저 엔진 경유 고지, 비보안 컨텍스트 안내(LOG D20). live 검증은 RUNBOOK §6.
 
 ## 9. 결정 사항 (확정)
@@ -163,6 +176,7 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 | Gemini 모델 | `gemini-3.1-flash-lite`, `thinkingBudget=0` | D8 |
 | LLM 어댑터 | `requests` REST 직접 호출 (구: `langchain-google-genai`) | D22 |
 | 프론트 빌드 | `dist/`는 커밋하지 않고 항상 빌드 | D9 |
+| 계정 | 가입 없는 게스트 계정(httpOnly 쿠키) + 서버에 연락처 보관, 대화 원문은 비저장, 30일 미사용 삭제 | D26 |
 | STT | 브라우저 Web Speech API(결정 A), 서버 Whisper는 미래 옵션 | D16 |
 | 토킹헤드 전처리 | SadTalker `full` + H.264 재인코딩 | D13 |
 | 페르소나 | 분석 best-effort, 실패 시 정적 폴백 | D15 |

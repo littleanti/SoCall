@@ -1,196 +1,198 @@
-# SoCall — 모바일 React UI/UX 와이어프레임
+# WIREFRAMES — SoCall 화면 설계 (게스트 계정 · 홈 → 통화)
 
-> 작성일: 2026-06-08 · 목적: persora의 React/Tailwind 모바일 셸을 기준으로 SoCall의 2개 화면(설정 → 통화)을 재구성한다. 기준: PRD 1.0 / TRD 1.0.
+> 작성 2026-12-05 (LOG D26, 상태: 완료 — 구현과 일치). 요구사항 PRD §4.9, API·저장 계약 TRD §13.
+> 이전 판(2026-06-08 — SetupPage → CallPage 2화면, Gemini 키 입력·Ollama 표시)은 git 이력에 있다. 통화 화면 내부 상태머신은 TRD §5.4가 단일 출처다.
 
-## 1. 공통 셸
+## 1. 근거 조사 (웹 검색, 2026-12-05)
 
-동일하게 맞출 것 (persora 차용):
-- `bg-slate-50` 베이스, 흰색/반투명 sticky 헤더, 인디고 액센트.
-- 중앙 정렬 max-w 컨테이너(모바일 우선, `max-w-lg`/`max-w-2xl`).
-- rounded-2xl 카드, soft shadow, fade/slide 애니메이션 톤.
-- Toast(우하단/상단 알림), 3-dot 로딩 인디케이터.
-- 모바일 viewport + web-app meta(`viewport-fit=cover`, `apple-mobile-web-app-capable`, `theme-color`).
+| 출처 | 관찰 | SoCall 적용 |
+|---|---|---|
+| 카카오톡 친구 탭 개편·원복 (2025-09 → 2025-12) | 첫 화면을 피드형으로 바꾸자 반발이 컸고(PXD가 리뷰 1,000건을 보니 42%가 불만), 3개월 만에 친구 **목록**을 첫 화면으로 되돌렸다 | 첫 화면 = 내가 만든 **사람 목록**. 피드·추천·광고성 요소를 두지 않는다 |
+| Character.AI · Replika 온보딩 | Replika는 긴 퀴즈 뒤 결제벽이 마찰로 지적됐고, Character.AI는 짧게 만들고 바로 대화하게 한다 | 상대 만들기는 4단계 짧은 마법사, 마지막 버튼 하나로 **저장 + 바로 전화** |
+| Baymard 게스트 체크아웃 연구 | 가입을 건너뛰려는 사람은 "Guest(게스트)"라는 단어가 든 버튼을 찾는다. 게스트 선택지를 가장 눈에 띄게 둬야 한다 | 시작 화면의 주 버튼 하나 = "게스트로 시작하기" |
+| 게스트 계정 패턴 (Privy·Backendless·Auth0 문서) | 서버가 발급한 불투명 토큰을 클라이언트에 두고, 만료(Privy 30일)와 삭제 경로를 함께 둔다. 서버는 토큰을 검증한다 | httpOnly 쿠키 + 30일 미사용 자동 삭제 + 설정의 "모든 데이터 지우기" |
+| 고령자 모바일 UX 체계적 문헌고찰(2025) · OzCHI 2024 | 단순한 내비게이션, 큰 글씨(최소 14pt)·큰 터치 영역과 넉넉한 간격, 음성 상호작용, 오류에 너그러운 화면이 핵심. 고정 가이드만으로는 부족해 사용자가 글자 크기를 직접 고를 수 있어야 한다 | 본문 18px, 글자 크기 3단계(설정), 화면마다 할 일 하나 |
+| WCAG 2.2 SC 2.5.8 / 2.5.5 · Apple HIG · Material | 최소 24px(AA), 권장 44px(AAA)·44pt·48dp | 주 버튼 높이 56px, 그 밖의 누르는 곳 48px 이상 |
+| 통화 앱 발신 화면 (Stream·CometChat SDK 문서, WhatsApp 베타) | 상대 이름·사진·"전화 거는 중" 문구·끊기 버튼, 큰 종료 버튼, 연결 상태 문구 | 발신 화면 = 사진 + "○○에게 전화 거는 중..." + 준비 단계 + 경과 시간. 통화 중 상단에 이름·통화 시간 |
+| ElliQ (2024 논문) | 글·버튼·음성을 함께 쓰는 다중 모달 화면이 어르신 대화를 돕는다 | 통화 중 음성/글 입력 병행 유지(기존) |
+| 네이버 클로바 케어콜 | 지난 통화 내용을 기억해 "허리는 좀 어떠세요?"처럼 이어 묻는 기능이 참여를 이끈다 | **이번 범위 밖** — 통화 내용 보관 정책 결정이 먼저다(PRD N6) |
+| 그리프테크 보도 (HereAfter·StoryFile) | 기대치를 알려 주고, 그만두고 싶을 때 떠날 길이 있어야 한다 | 연락처 삭제·모든 데이터 지우기를 찾기 쉬운 곳에 둔다 |
 
-다르게 유지할 것:
-- 앱 제목: `SoCall` / 부제 "AI 말벗 도우미".
-- **하단 4탭 네비 미채택** — 설정 → 통화의 2화면 선형 플로우이므로 단순 라우팅(`/`, `/call/:id`).
-- API 키는 **게이트가 아닌 선택 입력** — 키 없이도 Ollama 폴백으로 동작.
+출처: [KakaoTalk 친구 탭 원복 — Korea Times](https://www.koreatimes.co.kr/business/companies/20251216/kakaotalk-removes-instagram-style-feed-after-user-backlash) · [KakaoTalk 리디자인 분석 — designcompass](https://designcompass.org/en/2025/09/29/fall-or-innovation-a-deep-dive-into-kakaotalks-app-redesign) · [Replika 시작하기 — Replika Help](https://help.replika.com/hc/en-us/articles/115001095892-How-do-I-begin-Replika) · [Replika 온보딩 분석 — screensdesign](https://screensdesign.com/showcase/replika-ai-friend) · [Character.AI 시작하기 — Tom's Guide](https://www.tomsguide.com/ai/character-ai-is-absolutely-bonkers-and-gets-weirder-the-more-you-use-it-heres-how-to-get-started) · [Guest checkout 우선 노출 — Baymard](https://baymard.com/blog/make-guest-checkout-prominent) · [계정 생성 미루기 — Baymard](https://baymard.com/blog/delayed-account-creation) · [게스트 계정 — Privy](https://docs.privy.io/guide/react/authentication/guests) · [게스트 로그인 — Backendless](https://backendless.com/docs/js/users_guest_login.html) · [익명 세션 — Auth0](https://auth0.com/docs/manage-users/sessions/anonymous-sessions) · [고령자 앱 디자인 체계적 문헌고찰 — PMC](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC12350549/) · [Design for Older People — OzCHI 2024](https://outbox.eait.uq.edu.au/uqsville/OzCHI2024/Long%20Papers/Design%20for%20Older%20People%20-%20Improving%20the%20Usability%20of%20Mobile%20Apps%20through%20Targeted%20Design%20Recommendations.pdf) · [Senior accessibility recommendations — arXiv](https://arxiv.org/html/2504.12690v1) · [WCAG 2.2 Target Size (Minimum) — W3C](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html) · [Outgoing call UI — Stream](https://getstream.io/video/docs/react-native/ui-components/call/outgoing-call/) · [Outgoing call — CometChat](https://cometchat.com/docs/ui-kit/ios/outgoing-call) · [WhatsApp 통화 화면 — PhoneArena](https://www.phonearena.com/news/whatsapp-testing-redesign-for-its-calling-screen_id156769) · [ElliQ 논문 — PMC](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC10917141/) · [클로바 케어콜 — 네이버](https://navercorp.com/media/pressReleasesDetail?seq=32029) · [Grief tech — MIT Technology Review](https://www.technologyreview.com/2022/10/18/1061320/digital-clones-of-dead-people/amp/)
 
-```
-┌──────────────────────────────────────────────┐
-│  [logo] SoCall            ● Gemini / 로컬모드 │  ← sticky 헤더 + LLM 상태
-├──────────────────────────────────────────────┤
-│                                              │
-│            active route content              │
-│         mobile-first, 중앙 max-w             │
-│                                              │
-└──────────────────────────────────────────────┘
-        (하단 탭바 없음 — 선형 플로우)
-```
+조사 한계: 카카오톡 하단 탭 구조나 FaceTime·WhatsApp 통화 화면의 1차 설계 문서는 찾지 못했다(위 표의 통화 화면 근거는 SDK 문서·보도). 성과 수치는 대부분 회사 발표다.
 
-## 2. 라우트 1 — 설정 / 업로드 (`/`, SetupPage)
+## 2. 설계 원칙
 
-`upload.html`의 multipart 폼을 persora 카드/드롭존 스타일로 이식. 사진 미리보기·로딩 버튼 상태 유지. **Gemini 키 입력 필드 신규 추가**.
+| # | 원칙 | 근거(§1) | 화면에서 |
+|---|---|---|---|
+| P1 | 첫 화면은 사람 목록 | 카카오톡 원복 | 홈 = 연락처 카드 목록, 카드마다 바로 거는 초록 버튼 |
+| P2 | 한 화면에 할 일 하나 | 고령자 UX | 상대 만들기 4단계 마법사, 단계마다 "이전/다음" |
+| P3 | 크고 또렷하게 | 고령자 UX·WCAG | 본문 18px(`text-lg`), 주 버튼 56px, 보조 글씨는 `slate-500` 이상(대비 4.5:1+), 글자 크기 3단계 |
+| P4 | 아이콘에는 글자를 붙인다 | 고령자 UX | "‹ 뒤로", "⚙ 설정"처럼 글자 라벨, 통화 버튼도 "영상통화" |
+| P5 | 되돌릴 수 없는 일은 2단계 확인 | D24 통화 종료 | 통화 종료·연락처 삭제·모든 데이터 지우기 = 첫 탭에 "한 번 더 누르면 …" 3초. 브라우저 `confirm()` 대화상자는 쓰지 않는다 |
+| P6 | 가입 없이, 게스트 하나로 | Baymard·게스트 패턴 | 시작 화면 버튼 1개. 데이터는 이 브라우저의 게스트 쿠키에 묶이고 30일 미사용 시 삭제 |
+| P7 | 기다림을 보이게 | D24 | 연락처 준비 진행률(카드·프로필), 발신 화면 단계 문구·경과 시간 |
 
-```
-┌──────────────────────────────────────────────┐
-│  [logo] SoCall                               │
-│  AI 말벗 도우미 서비스                        │
-│                                              │
-│  ┌─ 인물 사진 ────────────────────────────┐  │
-│  │   [ 사진 선택 / 드래그 ]   [썸네일 미리보기]│  │  ← 파일 드롭존(persora AnalyzePage 패턴)
-│  │                              📎 photo.jpg │  │  ← 선택 시 파일명 표시
-│  └────────────────────────────────────────┘  │
-│  ┌─ 목소리 샘플 (wav/mp3) ─────────────────┐  │
-│  │   [ 오디오 파일 선택 ]        📎 voice.wav │  │  ← 선택 시 파일명 표시
-│  │   ▶ ───────●────────  0:03                │  │  ← <audio controls> 재생 미리듣기
-│  └────────────────────────────────────────┘  │
-│  ┌─ 대화 내역 ────────────────────────────┐  │
-│  │  [ 카카오톡 대화 내보내기 등...      ]   │  │  ← textarea
-│  │  [                                  ]   │  │
-│  └────────────────────────────────────────┘  │
-│                                              │
-│  ┌─ Gemini API 키 (선택) ──────────────────┐  │  ← 신규
-│  │  [ AIza...                     (비밀) ]  │  │  type=password, 재방문 시 localStorage prefill
-│  │  ⓘ 미입력 시 로컬 모델(Ollama)로 동작   │  │
-│  │  [AI Studio에서 키 발급 →]              │  │  GEMINI_API_KEY_HELP_URL
-│  │  ⚠ 입력 시 대화 내역이 Google로 전송됨  │  │  DR-1 고지
-│  │  (gemini-3.1-flash-lite 사용)           │  │
-│  └────────────────────────────────────────┘  │
-│                                              │
-│            [    통화 시작    ]               │  ← 로딩 시 "준비 중...(idle 영상 생성)"
-│                                              │
-│  [error-msg: 실패 시 표시]                    │
-└──────────────────────────────────────────────┘
-```
+하단 탭 바는 쓰지 않는다 — 주 화면이 연락처 하나뿐이고(설정은 가끔 들어간다), 탭이 늘수록 어르신이 길을 잃는다(P2). 설정은 홈 머리말 오른쪽 "⚙ 설정"으로 들어간다.
 
-상호작용:
-- 키 입력은 마운트 시 `keyStore.getApiKey()`로 prefill(재방문 재사용), 변경 시 localStorage 저장.
-- 사진 선택 → `FileReader` dataURL 썸네일 미리보기 + 파일명 표시(upload.html:54-63 이식).
-- 목소리 샘플 선택 → **파일명 표시 + `<audio controls>` 재생 미리듣기**. objectURL(`URL.createObjectURL`)로 재생하고 파일 변경·언마운트 시 `URL.revokeObjectURL`로 해제(누수 방지). 사진 미리보기와 동등한 "선택됨" 피드백을 양쪽 카드에 일관 제공.
-- 제출 → 버튼 로딩 상태, `FormData`(photo/audio/chat_history/api_key) → `POST /api/session`(Content-Type 수동 금지).
-- 성공 → `navigate('/call/' + session_id)`.
-- HTTPS 미구성 환경: 키 입력 비활성화 + 경고(NFR-5).
-
-## 3. 라우트 2 — 통화 (`/call/:sessionId`, CallPage)
-
-`call.html` + `call.js` 상태머신을 React로 이식. 영상 영역 전면 + 하단 입력 + 상태/대화.
+## 3. 정보 구조 · 흐름
 
 ```
-┌──────────────────────────────────────────────┐
-│ ┌──────────────────────────────────────────┐ │
-│ │                                          │ │
-│ │         [ 토킹헤드 영상 영역 ]           │ │  ← idle-a/idle-b/response (useRef)
-│ │     idle 순환 ⇄ 응답 재생 ⇄ idle         │ │     항상 muted+playsinline 자동재생
-│ │                                          │ │
-│ │         (로딩 시 3-dot 오버레이)         │ │  ← loading-overlay
-│ └──────────────────────────────────────────┘ │
-│  ● 연결됨 / 응답을 준비하고 있어요... / 말하는 중 │  ← status-bar + LLM 모드
-│                                              │
-│  ┌─ 대화 기록 ────────────────────────────┐  │
-│  │  (나) 안녕하세요                         │  │  chat-user
-│  │  (상대) 그래, 오랜만이구나               │  │  chat-assistant
-│  └────────────────────────────────────────┘  │
-│                                              │
-│  [ 말씀을 입력하세요...        ]  [ ▶ 전송 ] │  ← 입력 영역(Enter 전송)
-│                                              │
-│             [   통화 종료   ]                │  ← navigate('/') + cleanup
-└──────────────────────────────────────────────┘
+/welcome ──[게스트로 시작하기]──▶ /  (홈 · 연락처)
+                                   ├─[+ 새 연락처 만들기]──▶ /contacts/new  ① 이름 → ② 사진 → ③ 목소리 → ④ 대화 내역
+                                   │                          └─[저장하고 전화 걸기]──▶ /call/:sid
+                                   ├─[📞 영상통화]─────────────────────────────────▶ /call/:sid
+                                   ├─[카드]──▶ /contacts/:id  (프로필: 영상통화 걸기 · 연락처 삭제)
+                                   └─[⚙ 설정]──▶ /settings  (글자 크기 · 게스트 정보 · 모든 데이터 지우기)
+/call/:sid ──[통화 종료 ×2]──▶ /  + 토스트 "통화를 마쳤어요 · 3분 12초"
+```
+- 게스트 쿠키가 없으면 어느 주소로 들어와도 `/welcome`, 있으면 `/welcome` → `/`.
+- 첫 통화(만들자마자 거는 통화)는 연락처 준비(말투 분석 ∥ 대기 영상 2개)를 발신 화면에서 기다린다. 중간에 끊어도 준비는 계속되고, 홈 카드에 "준비 중"이 보인다. 준비된 연락처는 다시 걸면 몇 초 안에 연결된다.
+
+## 4. 화면별 와이어프레임
+
+### 4.1 시작 (`/welcome`, WelcomePage)
+```
+┌──────────────────────────────────────┐
+│              [logo 72]               │
+│        보고 싶은 사람과              │  ← text-3xl bold
+│        다시 영상통화해요             │
+│   사진과 목소리로 그리운 사람을       │  ← text-lg slate-600
+│   다시 만나는 AI 말벗이에요          │
+│  ┌────────────────────────────────┐  │
+│  │ 📷 사진 한 장과 목소리만 있으면 │  │  ← 기능 3줄(아이콘 + 글)
+│  │ 💬 대화 내역에서 말투를 익혀요  │  │
+│  │ 🔒 가입 없이 바로 시작해요      │  │
+│  └────────────────────────────────┘  │
+│  [        게스트로 시작하기       ]  │  ← 주 버튼 56px
+│  이 브라우저에 게스트 계정이 만들어져  │  ← text-base slate-500
+│  요. 30일 동안 쓰지 않으면 지워져요.  │
+└──────────────────────────────────────┘
 ```
 
-상태머신 (call.js 보존):
+### 4.2 홈 (`/`, HomePage)
 ```
-LOADING → IDLE ⇄ WAITING → PLAYING → IDLE
-- LOADING: /api/idle 로 idle mp4 fetch → blob URL 생성, WS 연결, history 로드
-- IDLE: 더블 버퍼 idle 영상 순환(ended 이벤트로 swap)
-- WAITING: 전송 → AudioContext unlock(제스처) → POST /api/message → 로딩 오버레이
-- PLAYING: WS job_complete(또는 폴링) → 응답 영상 muted 재생 + Web Audio 음성 동기 재생
-- 응답 ended → IDLE 복귀, 전송 버튼 재활성화
+┌──────────────────────────────────────┐
+│ [logo] SoCall               [⚙ 설정] │  ← 머리말
+│ 오늘은 누구와 이야기할까요?           │  ← text-2xl bold
+│ ┌──────────────────────────────────┐ │
+│ │ (사진64) 손주              (📞)  │ │  ← 카드 탭 = 프로필, 초록 원 56px = 바로 영상통화
+│ │          어제 통화 · 3번          │ │
+│ └──────────────────────────────────┘ │
+│ ┌──────────────────────────────────┐ │
+│ │ (사진64) 엄마              (📞)  │ │
+│ │          ◌ 준비 중 · 얼굴 1/2     │ │  ← 준비 중이면 진행률(3초 폴링)
+│ └──────────────────────────────────┘ │
+│ ┌ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┐ │
+│      ＋  새 연락처 만들기              │  ← 점선 카드 56px+
+│ └ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┘ │
+└──────────────────────────────────────┘
+빈 상태: "아직 만든 연락처가 없어요" + 3단계 안내(① 사진 ② 목소리 ③ 대화 내역) + 주 버튼 "첫 연락처 만들기"
 ```
+- 정렬: 마지막 통화 최근 순 → 만든 순. 부제: "아직 통화 전" / "방금 통화" / "N분 전 통화" / "어제 통화" / "N일 전 통화" + "· N번".
+- 준비 실패 카드: 부제 빨간 글씨 "준비하지 못했어요" — 📞를 누르면 다시 준비하며 건다.
+- 📞를 누르면 버튼이 "연결 중"으로 잠긴다(두 번 눌러 통화가 둘 생기지 않게).
 
-상호작용 주의(React 이식):
-- AudioContext는 전송 onClick 핸들러 안에서 동기 unlock(useEffect 금지).
-- 비디오/blob/WS/interval은 useRef + 단일 useEffect cleanup으로 관리.
-- WS 미연결 시 1.5s 폴링 폴백.
-- LLM 폴백 발생 시 status에 "로컬 모드로 응답 중" 표시(FR-22).
-
-## 3b. 라우트 2 (확장) — 음성 대화 모드 (Phase 6 · 구현 완료)
-
-> 텍스트 입력 대신 말로 대화하는 핸즈프리 모드. 통화 화면에 음성/텍스트 토글을 두고, 음성 모드에서는 입력폼 대신 마이크 패널(펄스 + 라이브 자막)을 표시한다. **구현 완료 — 커밋 `28c4b91`, CallPage + lib/speech.ts.** 미지원 브라우저(`isSpeechSupported()=false`)에서는 토글 자체를 숨기고 기존 3절 텍스트 화면으로 고정한다.
-
+### 4.3 새 연락처 (`/contacts/new`, NewContactPage — 4단계 마법사)
 ```
-┌──────────────────────────────────────────────┐
-│ ┌──────────────────────────────────────────┐ │
-│ │         [ 토킹헤드 영상 영역 ]           │ │
-│ │     듣기 ⇄ 응답 ⇄ 듣기 (연속 통화)        │ │
-│ └──────────────────────────────────────────┘ │
-│  ● 듣고 있어요... / 응답을 준비하고 있어요... / │  ← status-bar + LLM 모드 뱃지(3절 공유)
-│    말하는 중...                               │
-│  ┌─ 대화 기록 ────────────────────────────┐  │
-│  │  (나) 오늘 날씨가 참 좋네               │  │  ← 음성 인식 확정 텍스트도 채팅으로 표시
-│  └────────────────────────────────────────┘  │
-│                                              │
-│        [ 🎤 음성 ]  [ ⌨️ 텍스트 ]            │  ← 모드 토글(aria-pressed, 미지원 시 숨김)
-│                                              │
-│              ( ((🎤)) )                       │  ← 마이크 펄스 — 청취 중 ping 애니메이션
-│         "오늘 날씨가 참 좋네…"                 │  ← 라이브 자막(STT interim 결과)
-│       말씀하시면 자동으로 전달돼요             │  ← 어르신 친화 안내 문구
-│                                              │
-│             [   통화 종료   ]                │
-└──────────────────────────────────────────────┘
+┌──────────────────────────────────────┐
+│ [‹ 뒤로]        새 연락처             │
+│ 2 / 4 단계   ■■■■■■■■□□□□□□□□         │  ← 진행 막대
+│                                      │
+│ 그분의 사진을 골라 주세요             │  ← 단계 제목 text-2xl
+│ ┌──────────────────────────────────┐ │
+│ │        (미리보기 / 사진 고르기)    │ │  ← 큰 선택 영역(탭하면 파일 선택)
+│ └──────────────────────────────────┘ │
+│ ✓ 정면을 바라보는 얼굴이 크게 나온 사진 │  ← 팁 목록
+│ ✓ 밝은 곳에서 찍은 사진               │
+│                                      │
+│ [   이전   ] [        다음        ]  │  ← 하단 고정, 56px
+└──────────────────────────────────────┘
 ```
+| 단계 | 제목 | 입력 | 확인 |
+|---|---|---|---|
+| ① 이름 | 누구와 이야기할까요? | 상대방 이름(필수, 예: 손주·엄마), 대화 속 나의 이름(선택 — "카톡 대화에 나오는 내 이름을 적으면 말투를 더 잘 익히고, 그 이름으로 불러 드려요") | 이름 비면 안내 |
+| ② 사진 | 그분의 사진을 골라 주세요 | jpg/png ≤15MB, 미리보기, "다른 사진 고르기" | 없음·크기 |
+| ③ 목소리 | 그분의 목소리를 들려주세요 | `audio/*` ≤30MB, 파일명 + 재생 미리듣기, 팁(조용한 곳·혼자·10초 이상) | 없음·크기 |
+| ④ 대화 내역 | 나눈 대화가 있나요? | 붙여넣기 / `.txt` 첨부(카카오톡 내보내기), **선택** — 없으면 "따뜻한 기본 말투로 이야기해요" | — |
+- ④ 아래 고지: "대화 내역과 통화 중 메시지는 답변을 만들려고 Google Gemini로 전송돼요. 사진·목소리·말투 요약은 이 게스트 계정에 보관되고 30일 동안 쓰지 않으면 지워져요. 대화 원문은 저장하지 않아요."
+- 마지막 버튼 "저장하고 전화 걸기" → `POST /api/contacts` → `POST /api/contacts/{id}/call` → `/call/:sid`. 서버 오류(목소리 3초 미만 등)는 해당 단계로 돌아가 문구를 보여 준다.
+- "‹ 뒤로"는 ①에서 홈, ②~④에서 이전 단계. 입력한 값은 단계를 오가도 유지된다.
 
-상태머신 확장(TRD §11.3): `IDLE → LISTENING(마이크) → (continuous=false 침묵 자동 종료) → WAITING → PLAYING → LISTENING`(응답 영상 ended 시 자동 재청취).
-- 음성 모드 진입이 사용자 제스처 → 그 안에서 AudioContext 동기 unlock(텍스트 onSubmit 과 동일 패턴).
-- 응답 재생·작업 진행 중에는 청취 중단(half-duplex, 에코 방지) — barge-in 정책 FR-28. 펄스도 비활성 표시.
-- 음성/텍스트 모드는 언제든 토글 가능(텍스트 모드는 기존 3절 통화 화면).
-- 마이크 권한 거부(`not-allowed`) → 토스트("마이크 사용이 허용되지 않았어요. 텍스트로 대화해요.") 후 텍스트 모드 전환.
-- 연속 무발화 8회(MAX_SILENT_CYCLES) → 텍스트 모드 폴백 + 토스트("한동안 말씀이 없어 텍스트 모드로 바꿨어요…") — 마이크 무한 점유 방지.
-
-## 4. 상태/에러 표시 패턴
-- 헤더 우측: 세션의 LLM 모드 인디케이터 — `● Gemini` (키 사용) / `● 로컬` (Ollama).
-- 통화 중 오류(잘못된 키·폴백 불가): status-bar에 친절 메시지 + Toast. 스택트레이스 노출 금지(A3).
-- 설정 화면 키 발급 링크: persora의 외부 링크 버튼 패턴(아이콘 + "AI Studio에서 키 발급").
-
-## 5. 구현 메모
-- `src/App.tsx`는 헤더 + `<Routes>`(SetupPage, CallPage)만. persora의 4탭 nav·OnboardingModal 게이트는 제외.
-- `components/Toast.tsx`, `components/KeyInput.tsx`는 persora 컴포넌트 구조 참조.
-- Tailwind 토큰(인디고/슬레이트, rounded-2xl, soft shadow)은 persora `index.css`/`tailwind.config.js`에서 차용.
-- 기존 `static/style.css`의 통화 화면 레이아웃(전면 영상 + 하단 입력)은 Tailwind로 재구성하되 동작은 동일하게 유지.
-
-## 6. 라우트 1 — 설정 / 업로드 (`/`, SetupPage) — Phase 7 갱신
-
-> §2 의 SetupPage 를 갱신한다. **이름 입력(상대방 필수 / 나 선택)·대화 내역 `.txt` 파일 첨부** 신규 추가. 사진/음성/Gemini 키 카드는 유지. 상세: PRD §4.8, PERSONA.md §9.
-
-카드 배치 순서(모바일 우선 단일 컬럼): ① 인물 사진 → ② 목소리 샘플 → ③ **대화 상대(이름 2단)** → ④ **대화 내역(textarea + .txt 첨부)** → ⑤ Gemini 키 → ⑥ 통화 시작. 이름 카드를 대화 내역 바로 위에 두어 "누구의 대화인지" 선언 후 내용을 넣는 흐름.
-
+### 4.4 연락처 프로필 (`/contacts/:id`, ContactPage)
 ```
-┌──────────────────────────────────────────────┐
-│  ┌─ 대화 상대 ────────────────────────────┐  │  ← 신규(이름 2단, grid-cols-2)
-│  │  상대방 이름 *        나의 이름 (선택)   │  │
-│  │  [ 예: 손주      ]   [ 예: 할머니    ]   │  │  name=other_persona(자식·손주·친구) / my_name=노인 사용자(화자·호칭)
-│  │  ⓘ 상대방은 아바타가 흉내 낼 인물입니다. │  │  ← persora 라벨 반전 주의 안내
-│  │     나의 이름을 넣으면 화자를 구분하고,   │  │
-│  │     아바타가 당신을 그 이름으로 부릅니다. │  │
-│  └────────────────────────────────────────┘  │
-│  ┌─ 대화 내역 ──────────────────[ 📎.txt 첨부 ]┐│  ← 신규: 우상단 파일 첨부(accept=.txt)
-│  │  [ 카카오톡 대화 .txt 첨부 또는 붙여넣기 ]  ││  ← textarea(붙여넣기·첨부 모두 chatHistory로 수렴)
-│  │  [ 첨부 후에도 직접 수정 가능            ]  ││
-│  │                              📎 chat.txt   ││  ← 파일명(좌) + 길이(우) 피드백
-│  │                                   1,234자  ││
-│  └────────────────────────────────────────┘  │
-└──────────────────────────────────────────────┘
+┌──────────────────────────────────────┐
+│ [‹ 뒤로]                              │
+│            (사진 160 원형)            │
+│               손주                   │  ← text-3xl bold
+│        어제 통화 · 모두 3번            │
+│   💬 나눈 대화에서 말투를 익혔어요     │  ← 분석 성공 / "기본 말투로 이야기해요"
+│   🙋 나를 "할머니"(이)라고 불러요      │  ← my_name 있을 때
+│  [ ◌ 준비 중 · 얼굴 1/2 ]              │  ← 준비 중·실패 배너(실패면 사유)
+│  [        📞 영상통화 걸기       ]   │  ← 초록 64px
+│  [          연락처 삭제          ]   │  ← 보조(빨간 글씨) → 2단계 확인
+└──────────────────────────────────────┘
 ```
 
-스타일 토큰(기존 일관 유지):
-- 카드: `rounded-2xl bg-white border border-slate-200 p-4 shadow-soft-sm`
-- 카드 제목 라벨: `text-xs font-semibold uppercase tracking-wide text-slate-400`
-- 이름 input 라벨(persora 톤): `text-xs font-medium text-slate-500`, 필수 표식 `*` = `text-red-500`
-- input: `bg-slate-50 border-[1.5px] border-slate-200 rounded-xl px-3 py-2.5 text-sm … focus:border-indigo-500 focus:bg-white`
-- .txt 첨부 버튼: `inline-flex items-center gap-1.5 text-xs font-medium text-indigo-600 hover:text-indigo-500 cursor-pointer`(아이콘 + ".txt 첨부", `<input type="file" accept=".txt,text/plain" hidden>`)
+### 4.5 발신·준비 화면 (`/call/:sid` 준비 중, CallStatusScreen)
+```
+┌──────────────────────────────────────┐  ← 어두운 전체 화면
+│            ((  사진 144  ))           │  ← 펄스 링
+│        손주에게 전화 거는 중...        │  ← text-2xl
+│        얼굴을 준비하고 있어요 (1/2)    │  ← 단계 문구
+│     12초 · 처음 한 번만 1분쯤 걸려요   │  ← 기다릴 때만(준비된 연락처는 이 화면을 건너뜀)
+│           [  ✕ 끊기  ]               │  ← 빨간 원 72px → 홈 (준비는 계속)
+└──────────────────────────────────────┘
+오류: "통화를 준비하지 못했어요" + 사유 + [홈으로] / 세션 없음: "통화가 끝났어요" + [홈으로]
+```
 
-상호작용:
-- .txt 첨부 → `FileReader.readAsText(file,'utf-8')` → `parseKakaoChatTail(raw, MAX_CHAT_CHARS)` → textarea(`chatHistory`) 채움 + 파일명 표시. 채운 뒤 직접 편집 가능(state 단일 출처). 읽기 실패 → "대화 파일을 읽지 못했습니다. 다른 파일을 시도해 주세요."(CP949 깨짐 포함 동일 안내).
-- 붙여넣기 → 원문 유지, **제출 시 1회** `parseKakaoChatTail` 일괄 정규화(편집 중 머리말 깜빡임/커서 점프 방지).
-- 제출 검증 순서: photo → audio → **name(상대방, 필수, 클라이언트 검증)** → chatHistory(필수). `my_name` 빈값이면 FormData 미append(서버 단일 분석).
-- 제출 → `FormData`(photo/audio/chat_history/name/[my_name]/[api_key]) → `POST /api/session` → 성공 시 `navigate('/call/'+session_id)`. (응답의 `persona_analyzed`/`persona_provider` 는 표시 안 함 — 통화 화면 LLM 뱃지로 충분.)
+### 4.6 통화 (`/call/:sid` 준비 완료, CallPage)
+```
+┌──────────────────────────────────────┐
+│ 손주                         03:12   │  ← 상단 바(어두운): 이름 + 통화 시간
+│ ┌──────────────────────────────────┐ │
+│ │        [ 토킹헤드 영상 ]          │ │  ← 기존 VideoStage
+│ └──────────────────────────────────┘ │
+│ ● 연결됨 / 생각하고 있어요...          │  ← 상태 바(기존)
+│ 대화 기록 (기존 ChatLog)              │
+│ [🎤 음성] [⌨ 글]  (기존 토글)          │
+│ [ 말씀을 입력하세요… ] [보내기]        │
+│ [            통화 종료            ]  │  ← 2단계 확인(기존)
+└──────────────────────────────────────┘
+```
+- 전체 높이(`100dvh`) — 앱 공통 머리말을 없애고 통화 화면이 화면을 다 쓴다.
+- 통화를 끝내면 홈으로 가며 토스트 "통화를 마쳤어요 · 3분 12초".
+
+### 4.7 설정 (`/settings`, SettingsPage)
+```
+┌──────────────────────────────────────┐
+│ [‹ 뒤로]           설정               │
+│ 글자 크기                             │
+│ [  가  ] [  가  ] [  가  ]            │  ← 보통 / 크게 / 아주 크게(100·112.5·125%), 즉시 적용
+│ 내 계정                               │
+│  게스트 · 2026-12-05 시작 · 연락처 2명  │
+│  이 브라우저에서만 볼 수 있어요.        │
+│ 데이터 안내                            │
+│  (Gemini 전송 · 보관 30일 · 원문 미저장) │
+│ [       모든 데이터 지우기        ]   │  ← 빨간 보조 → 2단계 → /welcome
+└──────────────────────────────────────┘
+```
+
+## 5. 공통 컴포넌트 · 토큰
+- `PageHeader`(뒤로·제목·오른쪽 슬롯, 높이 56px, 흰 반투명 sticky), `ContactAvatar`(사진 원형, 실패 시 이름 첫 글자), `icons.tsx`(전화·더하기·톱니·뒤로·휴지통 SVG — 라이브러리 미추가).
+- 색: 브랜드 인디고(기존 `socall-gradient`), 통화 = `emerald-500/600`, 끊기·삭제 = `red-500/600`, 본문 `slate-900`, 보조 `slate-600`(작은 글씨도 `slate-500` 이상).
+- 크기: 본문 `text-lg`, 화면 제목 `text-2xl`, 주 버튼 `min-h-14 rounded-2xl text-lg font-semibold`, 보조 버튼 `min-h-12`.
+- 글자 크기: `lib/fontScale.ts` — `localStorage socall.fontScale`(`normal|large|xlarge`) → `<html>` `font-size` 100%·112.5%·125%. Tailwind가 rem 기반이라 전체가 함께 커진다. 앱 시작 때 적용(`main.tsx`).
+
+## 6. 상태 · 오류 문구
+| 상황 | 문구 | 위치 |
+|---|---|---|
+| 게스트 없음(401) | (자동) 시작 화면으로 | 전역 |
+| 연락처 20명 초과(409) | 연락처는 20명까지 만들 수 있어요. 안 쓰는 연락처를 지워 주세요. | 마법사 ④ |
+| 목소리 3초 미만·읽기 실패(400) | 서버 문구 그대로 + ③ 단계로 이동 | 마법사 |
+| 사진이 아님(400) | 서버 문구 그대로 + ② 단계로 이동 | 마법사 |
+| 연락처 준비 중 | 준비 중 · 말투 익히는 중 / 얼굴 k/N | 카드·프로필 |
+| 연락처 준비 실패 | 준비하지 못했어요 (사유) — 다시 걸면 다시 준비해요 | 카드·프로필 |
+| 없는 연락처(404) | 연락처를 찾을 수 없어요 + 홈으로 | 프로필 |
+| 통화 세션 없음(404·WS 4404) | 통화가 끝났어요 + 홈으로 | 통화 |
