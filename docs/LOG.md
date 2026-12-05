@@ -3,7 +3,7 @@
 > 작성 규칙은 루트 [`CLAUDE.md`](../CLAUDE.md) GR-1을 따른다. 최신 항목이 맨 위, `Dn`은 이 파일 안에서만 통용되는 일련번호다.
 > 헤더: 미푸시 `## [Unreleased] — <작업일> · Dn. 제목` → 푸시 `## [<푸시일>] — Dn. 제목` (작업일이 푸시일과 다르면 `— <작업일> ·`를 남긴다).
 
-## [Unreleased] — 2026-12-05 · D25. 영상/음성 알고리즘 개선 — 입력 정규화·TTS 후처리·idle 루프·캐시·워밍업·A/V 싱크 [feat]
+## [2026-12-05] — D25. 영상/음성 알고리즘 개선 — 입력 정규화·TTS 후처리·idle 루프·캐시·워밍업·A/V 싱크 [feat]
 - 상태: 완료
 - 배경: 사용자 요청(2026-12-05) "영상/음성 알고리즘 개선". 지금은 (1) 업로드 원본을 그대로 쓴다 — 휴대폰 사진의 EXIF 회전이 무시되고, 큰 사진은 SadTalker 시간만 늘리며, 홀수 해상도면 libx264(yuv420p) 재인코딩이 실패해 mp4v로 폴백(브라우저 검은 화면) 할 수 있다. 목소리 샘플의 앞뒤 무음·잡음·작은 음량이 그대로 화자 임베딩에 들어가고, m4a 등은 받지 못한다. (2) LLM 응답의 이모지·"ㅋㅋ"·마크다운을 TTS가 그대로 읽으려 하고, 합성 음성 앞뒤 무음·클리핑·float32 wav(용량 2배)가 그대로 나간다. (3) idle 영상은 3초짜리 3개를 이어 붙여 루프 경계에서 얼굴이 튄다. (4) 화자 임베딩·소스 3DMM 캐시가 1개짜리라 세션이 둘만 번갈아도 매번 다시 계산한다. (5) 첫 통화는 모델 로딩(수십 초)을 사용자가 기다린다. (6) 응답 음성은 영상 `canplay` 뒤에 fetch·디코드를 시작해 입 모양보다 늦게 나온다.
 - 범위:
@@ -36,7 +36,7 @@
   - 브라우저(Playwright): idle 길이 5.92s 확인, 이모지 섞인 메시지 → 단계 문구 → 재생 → idle 복귀, 콘솔 오류 0. 소리·입 모양 싱크는 귀·눈으로 확인하지 못함(헤드리스).
   - 미실행: 음성 모드 브라우저 회귀, 모바일 실기기, `SADTALKER_ENHANCER=gfpgan` 경로(기본 꺼짐).
 
-## [Unreleased] — 2026-12-05 · D24. 통화 UX 개선 — 즉시 입장·준비 화면·단계 표시·다시 보내기 [feat]
+## [2026-12-05] — D24. 통화 UX 개선 — 즉시 입장·준비 화면·단계 표시·다시 보내기 [feat]
 - 상태: 완료
 - 배경: 사용자 요청(2026-12-05) "UX 개선". 지금은 "통화 시작"을 누르면 SetupPage 버튼이 "준비 중..."인 채로 30~60초(분석 + idle 3개) 멈춰 있고, 응답 한 턴도 20초 넘게 3-dot만 보인다. 어르신이 "고장 났나" 하고 이탈하기 쉬운 구간이다. 통화 중 실패하면 다시 입력해야 하고, 세션이 만료되면 빈 화면에 토스트만 뜬다.
 - 범위:
@@ -69,7 +69,7 @@
   - 미실행: 음성 모드 브라우저 회귀(마이크 필요), 모바일 실기기.
 - D24 리뷰 반영: (M1) 응답 영상이 canplay 전에 실패하면 `{once}` 리스너가 남아 다음 턴에 두 음성이 겹쳐 재생 → 대기 중 시작 콜백을 ref로 들고 `playResponse`·`endResponse`·오류 때 떼어 냄 + `useWebAudio` 세대 카운터(늦게 끝난 디코드 무시). (M2) 서버 재시작 등으로 작업이 사라지면 `getStatus` 404를 네트워크 오류로 삼켜 영원히 busy → 폴링 404면 `fail(…, 404)`(→ 만료 화면), WS 4404면 `onNotFound` → `prep.markMissing()`. (L) `video.play()` 거부(자동 재생 차단)도 `onResponseError`로 복구, 단계는 llm → tts → video 순으로만 진행(늦은 폴링이 문구를 되돌리지 않게), idle 로드 실패 시 blob 회수·`!r.ok`면 중단, 준비 오류 화면에서도 소켓 close(keepalive가 실패 세션을 살려 두지 않게), 받을 소켓이 없으면 `_broadcast`가 락을 만들지 않음, 오류 세션의 409 문구를 "통화를 준비하지 못했어요…"로 분리, 쓰이지 않는 `discard_session` 삭제, SetupPage 상수를 import 뒤로. 보류: 작업 POST 응답보다 먼저 온 `job_stage`는 버려진다(llm 문구 한 번 누락 가능 — 표시만의 문제).
 
-## [Unreleased] — 2026-12-05 · D23. 코드 리팩토링 — 백엔드 모듈 분리·CallPage 분해 + 결함 수정 [chore]
+## [2026-12-05] — D23. 코드 리팩토링 — 백엔드 모듈 분리·CallPage 분해 + 결함 수정 [chore]
 - 상태: 완료
 - 배경: 사용자 요청(2026-12-05) "코드 리팩토링". `pipeline.py`(LLM 제외 후에도 TTS·SadTalker·페르소나·호환 패치가 한 파일)와 `CallPage.tsx`(930줄, 영상·오디오·작업·음성 상태머신이 한 컴포넌트)가 비대하다. D21에서 기록한 알려진 한계(TRD §9)도 함께 고친다.
 - 범위: (1) 백엔드를 평면 모듈로 분리 — `compat.py`(torch 호환 패치), `persona.py`(torch 무의존), `tts.py`, `avatar.py`(SadTalker), `media.py`(ffmpeg), `pipeline.py`(한 턴 오케스트레이터), 실행 명령 `python backend/server.py`는 그대로. (2) 결함 수정 — `/api/session`이 페르소나 분석 LLM 호출을 이벤트 루프에서 동기 실행(서버 전체가 수 초 멈춤) → executor로; `/media/{sid}/{file}` 형식 미검증 → 정규식 + 세션 디렉터리 내부 확인; 업로드 크기 무제한 → 사진 15MB·음성 30MB; `/api/message` 본문 검증·길이 500자; TTL이 생성 시각 기준이라 1시간 넘게 통화하면 중간에 세션이 지워짐 → 마지막 활동 기준 + 진행 중 작업 보호; WS 완료 푸시가 작업마다 1초 폴링 → SessionManager 이벤트 콜백 구동; 미사용 `jinja2` 의존성 제거. (3) 프론트 `CallPage`를 훅(`useWebAudio`·`useVoiceInput`·`useJobRunner`)과 컴포넌트(`VideoStage`·`ChatLog`·`VoicePanel`·`TextInputBar`)로 분해 — 동작(B1~B5 음성 강건화 포함)은 바꾸지 않는다.
@@ -93,7 +93,7 @@
   - 브라우저(Playwright, 텍스트 모드): 딥링크 진입 → history·idle 로드 → idle 더블 버퍼 스왑 → 전송 → "말하는 중..." 응답 영상 재생 → 종료 후 idle 복귀·전송 버튼 복구 → 통화 종료 `/` 이동, 콘솔 오류 0.
   - 미실행: 브라우저 음성 모드 회귀(RUNBOOK §6 — 마이크·Web Speech 필요, 자동화 불가). `useVoiceInput`은 상수·분기를 그대로 옮겼다.
 
-## [Unreleased] — 2026-12-05 · D22. LLM을 Gemini 단일로 — 서버 `.env` 키 풀 + timeout/한도 시 로테이션 [feat]
+## [2026-12-05] — D22. LLM을 Gemini 단일로 — 서버 `.env` 키 풀 + timeout/한도 시 로테이션 [feat]
 - 상태: 완료
 - 배경: 사용자 결정(2026-12-05) — "그냥 gemini만 쓰자. api 키 여러개 줄테니까, timeout이나 limit 발생하면 로테이션해줘." 키 4개를 받아 모두 `gemini-3.1-flash-lite`에서 200 응답을 확인했다. intelian 엔드포인트(OpenAI 호환)는 키가 거부돼(`Invalid API key`) 쓰지 않기로 했다.
 - 범위: (1) Ollama 폴백과 사용자 키 입력(BYOK)을 제거하고, 서버가 `backend/.env`의 `GEMINI_API_KEYS`(gitignore) 키 풀로 Gemini를 호출한다. (2) 429·타임아웃·5xx·망 오류면 다음 키로 넘기고 그 키에 쿨다운을 건다. 인증 오류 키는 비활성화한다. (3) LangChain을 걷어내고 Gemini REST를 `requests`로 직접 호출한다 — 상태 코드를 정확히 분류해야 로테이션 판단이 서고, 핀 고정 스택에 걸리는 의존성(`langchain-core` 등)이 줄며, history의 `{}` 템플릿 오해석(TRD §4 알려진 한계)이 사라진다. (4) 현재 사용자 메시지가 프롬프트에 두 번 들어가던 결함을 같이 고친다(generate_response 계약을 다시 쓰므로).
@@ -109,7 +109,7 @@
 - 결과: `llm.py`(GeminiKeyPool·GeminiClient·classify_http_error·extract_text·build_contents), `config.py`(dotenv, `GEMINI_API_KEYS`·`GEMINI_TIMEOUT_S`·`GEMINI_KEY_COOLDOWN_S`), `pipeline.generate_response(persona, history) -> str`(메시지 중복 결함 수정)·`analyze_persona` JSON 모드, Session/Job/응답에서 `api_key`·`llm_provider`·`persona_provider` 제거, requirements에서 LangChain 4종 제거. 프론트는 `KeyInput.tsx`·`keyStore.ts`·`lib/config.ts` 삭제, provider 뱃지 제거, SetupPage 전송 고지(FR-23) 추가.
 - 검증: 단위 테스트 `python -m unittest discover -s backend/tests` **12건 통과**(로테이션·쿨다운·retryDelay·인증 비활성·즉시 중단·안전 차단·파싱). live 스모크 **통과** — 실제 키로 `analyze_persona`(sample_chat, 4.2s, 11개 필드 JSON) + `generate_response`(1.1s, 페르소나 말투 응답). `py_compile` 5개 모듈 통과, `npm run build`(tsc 0 + vite) 통과. 브라우저 E2E는 D24·D25 검증에서 함께 수행 예정.
 
-## [Unreleased] — 2026-12-05 · D21. 문서 체계 재구성 — CLAUDE.md GR 도입, LOG 신설·소급, PRD/TRD/PLAN 현재 상태화 [docs]
+## [2026-12-05] — D21. 문서 체계 재구성 — CLAUDE.md GR 도입, LOG 신설·소급, PRD/TRD/PLAN 현재 상태화 [docs]
 - 상태: 완료
 - 배경: 사용자 요청(2026-12-05) — "현재 폴더의 CLAUDE.md 보고 기존 커밋들 기준으로 docs 부터 재구성". `docs/`의 PRD/TRD/PLAN은 2026-06-08 "리팩토링 착수 전 계획서" 형식이라 `[x]`/`[ ]` 표기와 "이번 리팩토링에서" 서술이 현재 코드와 섞여 있고, CLAUDE.md가 요구하는 `LOG.md`가 없다.
 - 범위: (1) `LOG.md` 신설 + git 이력 19커밋과 미커밋 1건(→ `6b8dc6d`)을 D1~D20으로 소급 기록, (2) PRD/TRD를 현재 상태 문서로 정정(계획 시점 서술 정리, 코드와 어긋난 서술 정정), (3) PLAN을 마일스톤(`M*`) 체계로 재편, (4) 보조 문서(WIREFRAMES/RUNBOOK/PERSONA/VOICE_TROUBLESHOOTING)는 유지하고 PRD/TRD에서 인덱스로 참조.
