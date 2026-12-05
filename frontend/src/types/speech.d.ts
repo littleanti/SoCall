@@ -43,6 +43,7 @@ interface SpeechRecognition extends EventTarget {
   onerror: ((event: SpeechRecognitionErrorEvent) => void) | null;
   onend: ((event: Event) => void) | null;
   onstart: ((event: Event) => void) | null;
+  onnomatch: ((event: Event) => void) | null;
 }
 
 interface SpeechRecognitionConstructor {

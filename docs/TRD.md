@@ -389,6 +389,9 @@ POST /api/transcribe   (audio chunk/blob) → { text }   # 또는 WS 스트리�
 - 에코/하울링: 스피커 출력이 마이크로 재유입 → **half-duplex 구현됨**(작업 진행·응답 재생 중 마이크 OFF).
 - GPU 경합: 방식 A 는 STT 가 브라우저에서 일어나 **해당 없음** (방식 B 전환 시 재검토).
 - 프라이버시: 인식 오디오가 브라우저 엔진(예: Chrome→Google) 경유 가능 → UI 고지. 음성 원본은 서버로 전송·저장되지 않으며 `/api/message` 페이로드는 텍스트뿐(DR 원칙 유지, RUNBOOK §6 17번 항목으로 검증).
+- **(제약·중요) 보안 컨텍스트**: 브라우저는 비보안 origin(`http://<LAN IP>:8000` 등)에서 마이크를 원천 차단한다 — 음성 모드는 **HTTPS 또는 localhost 접속에서만** 동작한다(NFR-5 와 동일 전제). `getSpeechSupport()` 가 `isSecureContext` 를 검사해 비보안 시 토글 대신 안내 문구를 표시한다(2026-06-12 수정 완료).
+- **(제약·중요) 온라인 의존**: Chrome 의 `webkitSpeechRecognition` 은 오디오를 Google 음성 서버로 보내 인식한다 — **오프라인(완전 로컬 Ollama 모드)에서는 음성 인식이 `network` 오류로 실패**한다. 오프라인 STT 는 Chrome 온디바이스 인식 검토 또는 방식 B(서버 Whisper)로만 가능.
+- **미작동 트러블슈팅·결함 수정**: `docs/VOICE_TROUBLESHOOTING.md`. 결함 B1(낙관적 listening 플래그 → onstart 기반 + 워치독)·B2(오류 분류 폴백)·B3(보안 컨텍스트 게이트)·B4-ⓐ(무음 힌트)·B5(onnomatch)는 **2026-06-12 수정 완료**. 잔여: B4-ⓑ getUserMedia 프리플라이트, P3 오프라인 STT.
 
 ## 12. Phase 7 — 페르소나 분석 인터페이스 계약 (대화 내역 → 통화 프롬프트)
 

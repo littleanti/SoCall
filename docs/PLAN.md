@@ -148,6 +148,7 @@ SoCall/
 - [x] 6d. `CallPage`: 음성/텍스트 모드 토글, 상태머신 확장 `IDLE→LISTENING→WAITING→PLAYING→LISTENING`(응답 종료 시 자동 재청취), barge-in=half-duplex(응답 재생 중 청취 중단). 음성 인식 시작이 사용자 제스처(토글/탭)이므로 AudioContext unlock 도 그 안에서 동기 수행.
 - [x] 6e. 라이브 자막(STT interim 결과), 마이크 펄스 시각화, 고령 사용자 친화 안내 문구·마이크 권한 UX.
 - [~] 6f. 검증: 정적 게이트(`tsc --noEmit`+`vite build`) 통과 + 적대적 리뷰. **iOS Safari getUserMedia/권한·에코·한국어 STT 정확도 live 검증은 실제 브라우저/모바일 필요 → RUNBOOK §6**.
+- [~] 6g. **음성 인식 미작동 강건화** (live 테스트에서 "말해도 텍스트 안 나옴" 보고, 2026-06-12 분석 → `docs/VOICE_TROUBLESHOOTING.md`): [x] P0 보안 컨텍스트 게이트(`getSpeechSupport`)·오류 분류 폴백(`FATAL_SPEECH_ERRORS` 즉시 중단 + 원인별 안내), [x] P1 onstart 워치독(낙관적 listening 플래그 제거, 1s·3회 상한)·무음 3사이클 힌트, [x] P2 onnomatch 처리 + 트리아지 콘솔 로그. 잔여: [ ] P2 getUserMedia 프리플라이트, [ ] P3 오프라인 STT(Chrome 온디바이스/서버 Whisper) 검토. live 재검증 필요(RUNBOOK §6g).
 - **출구 조건(정적)**: 음성/텍스트 토글·연속 루프·폴백(미지원 시 텍스트 모드)·정적 게이트 통과 + 차단 0 → `ready-for-live-test`. live 는 RUNBOOK.
 
 ### Phase 7 — 대화 내역 기반 페르소나 분석 (persora 탭 1 이식) ✅ 완료(2026-06-09, 커밋 d74ee1f)
