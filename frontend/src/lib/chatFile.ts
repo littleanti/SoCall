@@ -1,7 +1,7 @@
 // 카카오톡 대화 파일(.txt) / 평문 대화 파서 — 페르소나 분석 입력 정규화.
 // persora src/lib/chatFile.ts 이식. 대화 파일은 클 수 있으므로 말미(tail)만 잘라
 // 페르소나 분석에 쓴다(최근 대화일수록 현재 말투/관계를 잘 반영).
-// 서버(backend/pipeline.py:parse_kakao_chat_tail)와 동일 로직·동일 상한을 유지한다(TRD §12).
+// 서버(backend/persona.py:parse_kakao_chat_tail)와 동일 로직·동일 상한을 유지한다(TRD §12).
 
 /** 분석 입력 상한(문자). ★ 서버 PERSONA_ANALYSIS_MAX_CHARS(6000)와 반드시 일치(단일 출처). */
 export const MAX_CHAT_CHARS = 6000;
@@ -13,7 +13,7 @@ export const MAX_CHAT_CHARS = 6000;
 function isKakaoHeaderLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return true; // 머리말 사이의 빈 줄은 함께 흡수
-  if (/님과의\s*(카카오톡\s*)?대화$/.test(trimmed)) return true;
+  if (/님과의?\s*(카카오톡\s*)?대화$/.test(trimmed)) return true; // 실제 export: "OOO 님과 카카오톡 대화"
   if (/^저장한 날짜\s*:/.test(trimmed)) return true;
   if (/^Date Saved\s*:/i.test(trimmed)) return true;
   // 날짜 구분선: 양끝 하이픈으로 감싼 "YYYY년 M월 D일 ..." 형태

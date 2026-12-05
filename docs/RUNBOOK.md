@@ -2,7 +2,7 @@
 
 > 작성일: 2026-06-09 · Phase 0~5 정적 검증(빌드/컴파일/키 비유출/통합) 완료 후, **실제 실행 검증(5a/5b/5c)** 을 위한 수동 절차.
 >
-> 정적 검증 상태: ✅ frontend `npm run build`(tsc 0 + vite) green · ✅ backend `py_compile` OK · ✅ 키 비유출(no-leak) · ✅ REST/WS 프론트↔백엔드 계약 일관. 아래 항목은 GPU + Ollama + 실제 Gemini 키 + 브라우저가 필요해 코드만으로는 검증 불가하다.
+> 정적 검증 상태: ✅ frontend `npm run build`(tsc 0 + vite) green · ✅ backend `py_compile` OK · ✅ 키 비유출(no-leak) · ✅ REST/WS 프론트↔백엔드 계약 일관. 아래 항목은 GPU + 실제 Gemini 키 + 브라우저가 필요해 코드만으로는 검증 불가하다.
 
 ## 사전 준비
 

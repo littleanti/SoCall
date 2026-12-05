@@ -1,0 +1,40 @@
+// 텍스트 입력 바 — 서버 상한(MAX_MESSAGE_CHARS=500)과 같은 maxLength 로 이유 모를 400 을 막는다.
+
+import type { FormEvent } from 'react';
+
+export const MAX_MESSAGE_CHARS = 500;
+
+export default function TextInputBar({
+  value,
+  onChange,
+  onSubmit,
+  disabled,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: (e: FormEvent) => void;
+  disabled: boolean;
+}) {
+  return (
+    <form onSubmit={onSubmit} className="flex items-center gap-2 px-4 py-3 bg-white border-t border-slate-200">
+      <input
+        type="text"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="말씀을 입력하세요..."
+        autoComplete="off"
+        enterKeyHint="send"
+        maxLength={MAX_MESSAGE_CHARS}
+        className="flex-1 min-w-0 px-4 py-2.5 rounded-full bg-slate-100 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-300"
+      />
+      <button
+        type="submit"
+        disabled={disabled || !value.trim()}
+        aria-label="전송"
+        className="flex-shrink-0 w-11 h-11 rounded-full bg-socall-gradient text-white flex items-center justify-center shadow-glow-sm disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
+      >
+        ▶
+      </button>
+    </form>
+  );
+}

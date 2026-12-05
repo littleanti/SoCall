@@ -3,6 +3,30 @@
 > 작성 규칙은 루트 [`CLAUDE.md`](../CLAUDE.md) GR-1을 따른다. 최신 항목이 맨 위, `Dn`은 이 파일 안에서만 통용되는 일련번호다.
 > 헤더: 미푸시 `## [Unreleased] — <작업일> · Dn. 제목` → 푸시 `## [<푸시일>] — Dn. 제목` (작업일이 푸시일과 다르면 `— <작업일> ·`를 남긴다).
 
+## [Unreleased] — 2026-12-05 · D23. 코드 리팩토링 — 백엔드 모듈 분리·CallPage 분해 + 결함 수정 [chore]
+- 상태: 완료
+- 배경: 사용자 요청(2026-12-05) "코드 리팩토링". `pipeline.py`(LLM 제외 후에도 TTS·SadTalker·페르소나·호환 패치가 한 파일)와 `CallPage.tsx`(930줄, 영상·오디오·작업·음성 상태머신이 한 컴포넌트)가 비대하다. D21에서 기록한 알려진 한계(TRD §9)도 함께 고친다.
+- 범위: (1) 백엔드를 평면 모듈로 분리 — `compat.py`(torch 호환 패치), `persona.py`(torch 무의존), `tts.py`, `avatar.py`(SadTalker), `media.py`(ffmpeg), `pipeline.py`(한 턴 오케스트레이터), 실행 명령 `python backend/server.py`는 그대로. (2) 결함 수정 — `/api/session`이 페르소나 분석 LLM 호출을 이벤트 루프에서 동기 실행(서버 전체가 수 초 멈춤) → executor로; `/media/{sid}/{file}` 형식 미검증 → 정규식 + 세션 디렉터리 내부 확인; 업로드 크기 무제한 → 사진 15MB·음성 30MB; `/api/message` 본문 검증·길이 500자; TTL이 생성 시각 기준이라 1시간 넘게 통화하면 중간에 세션이 지워짐 → 마지막 활동 기준 + 진행 중 작업 보호; WS 완료 푸시가 작업마다 1초 폴링 → SessionManager 이벤트 콜백 구동; 미사용 `jinja2` 의존성 제거. (3) 프론트 `CallPage`를 훅(`useWebAudio`·`useVoiceInput`·`useJobRunner`)과 컴포넌트(`VideoStage`·`ChatLog`·`VoicePanel`·`TextInputBar`)로 분해 — 동작(B1~B5 음성 강건화 포함)은 바꾸지 않는다.
+- 문서 검토(4종):
+  - PRD — 변경 예정(구현 위치 표기만): 요구사항·범위·성공 기준은 그대로다(결함 수정은 기존 FR을 지키는 쪽). FR-2·FR-11·FR-14 등의 *구현:* 표기가 파일 이동으로 바뀐다.
+  - TRD — 변경 예정: §1 다이어그램, §3.2~3.4 모듈·계약(신규 모듈, 업로드 제한, WS 이벤트), §5.1/§5.4 프론트 구조, §9 알려진 한계 해소, §10 테스트, §12.2 페르소나 심볼 위치(`pipeline.py`→`persona.py`).
+  - PLAN — 변경 예정: M10 항목.
+  - LOG — 변경 예정: 본 항목.
+- 변경 파일(예정): `backend/{compat,persona,tts,avatar,media,pipeline,session_manager,server,config}.py`, `backend/requirements.txt`, `backend/tests/test_persona.py`·`test_server.py`(신규), `frontend/src/routes/CallPage.tsx`, `frontend/src/hooks/*`(신규), `frontend/src/components/{VideoStage,ChatLog,VoicePanel,TextInputBar}.tsx`(신규), `README.md`·`AGENTS.md`(구조)
+- 검증(예정): unittest(기존 12 + 페르소나 파서 + 서버 검증), `py_compile`, `npm run build`, 서버 기동 후 `/media` 경로 탈출·업로드 제한 응답 확인. 브라우저 음성 회귀(RUNBOOK §6)는 자동화 불가 — 미실행이면 그렇게 적는다.
+- 재검토(②) 정정: (a) PRD를 "해당 없음"으로 적고 구현 위치는 고친다고 해 모순 → "변경 예정(구현 위치 표기만)"으로. (b) TRD §12.2가 `pipeline.py`를 가리킴 → 대상 절에 추가. (c) 서버 테스트가 `server.py`를 import하면 torch·TTS·SadTalker까지 끌려와 느리고 GPU 환경에 묶인다 → `tts.py`·`avatar.py`의 무거운 라이브러리 import를 첫 사용 시점으로 미룬다(모델 로딩은 원래 첫 사용 시라 동작 차이는 서버 기동이 빨라지는 것뿐). (d) "마지막 활동"의 정의가 없었다 → 그 세션에 대한 API·WS 접근(30초 keepalive 포함)마다 갱신, 대기·처리 중 작업이 있는 세션은 정리 대상에서 뺀다. (e) README·AGENTS에 D22에서 못 지운 "Ollama 폴백" 서술이 남아 있다 → 구조 갱신 때 함께 정정. (f) 입력 500자 제한은 서버만 막으면 사용자가 이유를 모른다 → 텍스트 입력창 `maxLength=500`도 함께.
+- 재검토(②) 추가 결함(코드 정독 중 발견): (g) idle 생성이 GPU 큐가 아니라 기본 executor에서 돈다 — 다른 세션의 응답 작업과 SadTalker가 동시에 돌 수 있다(전역 소스 캐시 경합·VRAM 초과 위험) → GPU 큐로 보낸다. (h) 사진에서 얼굴을 못 찾으면 `AvatarError`가 처리되지 않아 `/api/session`이 본문 없는 500을 낸다 → 422 + 안내 문구, 만든 세션은 지운다. (i) TTS 모델을 못 불러오면 `synthesize_voice`가 None을 돌려주고도 진행해 SadTalker의 엉뚱한 오류가 나온다 → 음성 합성 실패를 바로 알린다.
+- 실행 중 추가 결함(⑤ 기록): (j) 카카오톡 머리말 패턴이 `님과의`만 잡았는데 실제 PC export 첫 줄은 `"OOO 님과 카카오톡 대화"`(`assets/sample_chat.txt`)라 머리말이 하나도 걷히지 않았다 → `님과의?`(서버 `persona.py`·프론트 `chatFile.ts`). (k) 서버가 완료를 즉시 푸시하게 되면서, 즉시 실패한 작업(키 없음 등)의 `job_complete`가 `POST /api/message` 응답보다 먼저 도착해 버려지는 경합이 생긴다 → `useJobRunner`가 job_id보다 먼저 온 완료를 보관했다 매칭. (l) 작업 도중 WS가 끊겼다 재연결되면 그 사이 완료 메시지를 잃고 화면이 영원히 "응답을 준비하고 있어요"에 머문다(기존 결함) → WS 연결 중에도 5초 안전 폴링. (m) 음성 모드에서 작업 오류가 나면 마이크가 꺼진 채 멈췄다(기존 결함) → 오류 뒤에도 `voice.resume()`. (n) 그 밖의 예외는 내부 문자열(경로 등)을 `job.error`로 그대로 보냈다 → 고정 문구 + `logger.exception`. (o) `submitText`가 job_id를 받기 전 구간에는 작업 중으로 보지 않아 이중 전송 창이 있었다 → `busy`를 전송 즉시 켠다.
+- 예정 대비 달라진 점: PRD는 "구현 위치 표기만" 바꿀 예정이었으나, 사용자에게 보이는 새 경계(업로드 413/400·얼굴 미검출 422·메시지 500자·5초 안전 폴링)를 FR-1·FR-2·FR-14·FR-35에 한 줄씩 적었다(요구사항 ID·범위는 불변). `/api/message`는 pydantic 대신 수동 검증으로 했다 — FastAPI 기본 422 `{detail:[…]}`는 프론트의 `{error}` 계약과 달라 사용자에게 "요청 실패 (422)"만 보인다.
+- 변경 파일(실제): 신규 `backend/{compat,persona,tts,avatar,media}.py`, `backend/tests/{test_persona,test_server}.py`, `frontend/src/hooks/{useJobRunner,useVoiceInput,useWebAudio}.ts`, `frontend/src/components/{VideoStage,ChatLog,VoicePanel,TextInputBar}.tsx` / 수정 `backend/{pipeline,session_manager,server,config}.py`, `backend/requirements.txt`(jinja2 제거), `frontend/src/routes/CallPage.tsx`(914→195줄), `frontend/src/lib/chatFile.ts`, `README.md`, `AGENTS.md`, `docs/{PRD,TRD,PLAN,LOG,RUNBOOK}.md`(RUNBOOK은 D22에서 남은 "Ollama" 한 줄).
+- 검증(실행·통과):
+  - unittest 34건 통과(`test_llm` 12 + `test_persona` 10 + `test_server` 12, 0.17초) · `py_compile` 전 모듈 · `npm run build`(tsc 0 + vite).
+  - 서버 import 1.3초·torch 미로드 확인. GPU 스모크(지연 로딩 경로): idle 1개 31초(모델 로딩 포함), TTS 31초(로딩 포함), 응답 영상 17.4초, 산출물 H.264 High yuv420p.
+  - live API E2E(실제 Gemini·GPU): 경로 탈출 요청은 파일 미노출, 501자 메시지 400, 세션 생성 200·`persona_analyzed=true` 56초, WS로 `job_complete` 수신(폴링 없이) 69초(첫 TTS 로딩 포함), 응답 영상 200.
+  - 이벤트 루프 블로킹 해소 실측: 세션 생성 42.7초 동안 다른 요청 84건 — 최대 34ms·중앙값 2ms.
+  - 브라우저(Playwright, 텍스트 모드): 딥링크 진입 → history·idle 로드 → idle 더블 버퍼 스왑 → 전송 → "말하는 중..." 응답 영상 재생 → 종료 후 idle 복귀·전송 버튼 복구 → 통화 종료 `/` 이동, 콘솔 오류 0.
+  - 미실행: 브라우저 음성 모드 회귀(RUNBOOK §6 — 마이크·Web Speech 필요, 자동화 불가). `useVoiceInput`은 상수·분기를 그대로 옮겼다.
+
 ## [Unreleased] — 2026-12-05 · D22. LLM을 Gemini 단일로 — 서버 `.env` 키 풀 + timeout/한도 시 로테이션 [feat]
 - 상태: 완료
 - 배경: 사용자 결정(2026-12-05) — "그냥 gemini만 쓰자. api 키 여러개 줄테니까, timeout이나 limit 발생하면 로테이션해줘." 키 4개를 받아 모두 `gemini-3.1-flash-lite`에서 200 응답을 확인했다. intelian 엔드포인트(OpenAI 호환)는 키가 거부돼(`Invalid API key`) 쓰지 않기로 했다.

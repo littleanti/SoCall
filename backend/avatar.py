@@ -1,0 +1,236 @@
+"""
+토킹헤드 영상 — SadTalker 직접 호출 + idle 영상 생성 (TRD §3.2).
+
+SadTalker 내부 모듈(torch 포함)은 첫 사용 때 import 한다 — 서버 기동·테스트가 GPU 스택에 묶이지
+않게(LOG D23). 사용 가능 여부도 그때 판정한다(없으면 AvatarError 로 안내).
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import threading
+from time import strftime
+
+import numpy as np
+import soundfile as sf
+
+import compat
+from config import (
+    SADTALKER_DIR, SADTALKER_CHECKPOINT_DIR, SADTALKER_RESULT_DIR, SADTALKER_PREPROCESS,
+    OUTPUT_DIR, IDLE_DURATION_SEC, NOISE_AMPLITUDE,
+)
+from media import transcode_to_h264
+
+
+class AvatarError(Exception):
+    """토킹헤드 영상 생성 관련 에러(사용자에게 보여도 되는 메시지)."""
+
+
+class FaceNotFoundError(AvatarError):
+    """사진에서 얼굴을 찾지 못함 — 서버 문제가 아니라 사진을 바꿔야 하는 경우."""
+
+
+# ──────────────────────────────────────────────
+# SadTalker 모듈·모델 로딩 (지연, 싱글턴)
+# ──────────────────────────────────────────────
+
+_st = None                 # SadTalker 내부 함수/클래스 묶음(dict). import 실패면 False
+_sadtalker_models = None
+_load_lock = threading.Lock()
+# 소스 이미지 3DMM 전처리 캐시 (동일 이미지 재사용)
+_source_image_cache = {"path": None, "first_coeff_path": None, "crop_pic_path": None, "crop_info": None}
+
+
+def _sadtalker_modules():
+    """SadTalker 내부 모듈을 import 해 dict 로 돌려준다. 없으면 None."""
+    global _st
+    if _st is None:
+        with _load_lock:
+            if _st is None:
+                _st = _import_sadtalker()
+    return _st or None
+
+
+def _import_sadtalker():
+    if not os.path.isdir(SADTALKER_DIR):
+        return False
+    compat.apply()
+    if SADTALKER_DIR not in sys.path:
+        sys.path.insert(0, SADTALKER_DIR)
+    try:
+        from src.utils.preprocess import CropAndExtract
+        from src.test_audio2coeff import Audio2Coeff
+        from src.facerender.animate import AnimateFromCoeff
+        from src.generate_batch import get_data
+        from src.generate_facerender_batch import get_facerender_data
+        from src.utils.init_path import init_path
+    except ImportError:
+        return False
+    return {
+        "CropAndExtract": CropAndExtract,
+        "Audio2Coeff": Audio2Coeff,
+        "AnimateFromCoeff": AnimateFromCoeff,
+        "get_data": get_data,
+        "get_facerender_data": get_facerender_data,
+        "init_path": init_path,
+    }
+
+
+def get_sadtalker_models():
+    """SadTalker 3개 모델(preprocess, audio2coeff, animate)을 싱글턴으로 로드한다. 불가하면 None."""
+    global _sadtalker_models
+    if _sadtalker_models is not None:
+        return _sadtalker_models
+    st = _sadtalker_modules()
+    if st is None:
+        return None
+    with _load_lock:
+        if _sadtalker_models is not None:
+            return _sadtalker_models
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        config_dir = os.path.join(SADTALKER_DIR, "src", "config")
+        paths = st["init_path"](SADTALKER_CHECKPOINT_DIR, config_dir, size=256, old_version=False,
+                                preprocess=SADTALKER_PREPROCESS)
+        _sadtalker_models = {
+            "preprocess": st["CropAndExtract"](paths, device),
+            "audio_to_coeff": st["Audio2Coeff"](paths, device),
+            "animate_from_coeff": st["AnimateFromCoeff"](paths, device),
+            "device": device,
+        }
+        return _sadtalker_models
+
+
+# ──────────────────────────────────────────────
+# 토킹헤드 영상
+# ──────────────────────────────────────────────
+
+def animate_avatar(source_image: str, driven_audio: str, output_path: str | None = None) -> str:
+    """사진(source_image)을 음성(driven_audio)에 맞춰 말하게 한 mp4 경로를 돌려준다.
+
+    Raises:
+        AvatarError: SadTalker 미설치·체크포인트 없음·얼굴 미검출·실행 실패.
+    """
+    global _source_image_cache
+
+    st = _sadtalker_modules()
+    if st is None:
+        raise AvatarError(
+            f"SadTalker를 찾을 수 없습니다.\n"
+            f"설정된 경로: {SADTALKER_DIR}\n"
+            f"다음 명령으로 설치하세요:\n"
+            f"  git clone https://github.com/OpenTalker/SadTalker.git"
+        )
+    if not os.path.exists(SADTALKER_CHECKPOINT_DIR):
+        raise AvatarError(
+            f"SadTalker 체크포인트를 찾을 수 없습니다.\n"
+            f"경로: {SADTALKER_CHECKPOINT_DIR}\n"
+            f"SadTalker/checkpoints/ 에 모델 가중치를 다운로드하세요."
+        )
+
+    try:
+        models = get_sadtalker_models()
+        if models is None:
+            raise AvatarError("SadTalker 모델 로딩에 실패했습니다.")
+
+        preprocess_model = models["preprocess"]
+        audio_to_coeff = models["audio_to_coeff"]
+        animate_from_coeff = models["animate_from_coeff"]
+        device = models["device"]
+
+        pic_path = os.path.abspath(source_image)
+        audio_path = os.path.abspath(driven_audio)
+        save_dir = os.path.join(SADTALKER_RESULT_DIR, strftime("%Y_%m_%d_%H.%M.%S"))
+        os.makedirs(save_dir, exist_ok=True)
+
+        # 소스 이미지 3DMM 전처리 (동일 이미지면 캐시 재사용)
+        if _source_image_cache["path"] != pic_path:
+            first_frame_dir = os.path.join(save_dir, "first_frame_dir")
+            os.makedirs(first_frame_dir, exist_ok=True)
+            first_coeff_path, crop_pic_path, crop_info = preprocess_model.generate(
+                pic_path, first_frame_dir, SADTALKER_PREPROCESS, source_image_flag=True, pic_size=256
+            )
+            if first_coeff_path is None:
+                raise FaceNotFoundError("사진에서 얼굴을 찾지 못했어요. 정면 얼굴이 잘 보이는 사진을 올려 주세요.")
+
+            cache_dir = os.path.join(OUTPUT_DIR, "_source_cache")
+            os.makedirs(cache_dir, exist_ok=True)
+            cached_coeff = shutil.copy2(first_coeff_path, cache_dir)
+            cached_crop = shutil.copy2(crop_pic_path, cache_dir)
+
+            _source_image_cache = {
+                "path": pic_path,
+                "first_coeff_path": cached_coeff,
+                "crop_pic_path": cached_crop,
+                "crop_info": crop_info,
+            }
+        else:
+            first_coeff_path = _source_image_cache["first_coeff_path"]
+            crop_pic_path = _source_image_cache["crop_pic_path"]
+            crop_info = _source_image_cache["crop_info"]
+
+        # audio → coefficients
+        batch = st["get_data"](first_coeff_path, audio_path, device, ref_eyeblink_coeff_path=None, still=True)
+        coeff_path = audio_to_coeff.generate(batch, save_dir, pose_style=0, ref_pose_coeff_path=None)
+
+        # coefficients → video
+        data = st["get_facerender_data"](
+            coeff_path, crop_pic_path, first_coeff_path, audio_path,
+            batch_size=1, expression_scale=1.0, still_mode=True, preprocess=SADTALKER_PREPROCESS, size=256,
+        )
+        result = animate_from_coeff.generate(
+            data, save_dir, pic_path, crop_info,
+            enhancer=None, background_enhancer=None, preprocess=SADTALKER_PREPROCESS, img_size=256,
+        )
+
+        final_path = output_path or (save_dir + ".mp4")
+        os.makedirs(os.path.dirname(os.path.abspath(final_path)), exist_ok=True)
+        # 브라우저 호환을 위해 H.264 로 재인코딩 (full 경로 산출물은 mp4v 라 브라우저/VSCode 에서
+        # 검은 화면). 실패 시 원본을 그대로 이동(최소한 네이티브 플레이어에서는 재생 가능).
+        if transcode_to_h264(result, final_path):
+            try:
+                os.remove(result)
+            except OSError:
+                pass
+        else:
+            shutil.move(result, final_path)
+
+        shutil.rmtree(save_dir, ignore_errors=True)
+        return final_path
+
+    except AvatarError:
+        raise
+    except Exception as e:
+        raise AvatarError(f"SadTalker 실행 중 오류 발생:\n{str(e)[-1000:]}") from e
+
+
+# ──────────────────────────────────────────────
+# Idle 영상
+# ──────────────────────────────────────────────
+
+def generate_near_silent_wav(
+    output_path: str,
+    duration_sec: float = IDLE_DURATION_SEC,
+    amplitude: float = NOISE_AMPLITUDE,
+    sample_rate: int = 16000,
+    seed: int = 0,
+) -> str:
+    """저진폭 화이트노이즈 WAV를 생성한다 (idle 영상 구동용)."""
+    rng = np.random.default_rng(seed)
+    samples = int(duration_sec * sample_rate)
+    noise = (rng.standard_normal(samples) * amplitude).astype(np.float32)
+    sf.write(output_path, noise, sample_rate)
+    return output_path
+
+
+def generate_idle_videos(source_image: str, output_dir: str, count: int = 3) -> list[str]:
+    """seed 가 다른 무음 WAV 로 미세하게 다른 idle 영상 count 개를 만든다."""
+    idle_videos = []
+    for i in range(count):
+        wav_path = os.path.join(output_dir, f"idle_{i}.wav")
+        generate_near_silent_wav(wav_path, seed=i * 42)
+        video_path = animate_avatar(source_image, wav_path, output_path=os.path.join(output_dir, f"idle_{i}.mp4"))
+        idle_videos.append(video_path)
+    return idle_videos

@@ -15,12 +15,11 @@ pillow
 imageio
 imageio-ffmpeg
 
-# 4. Web framework and LLM
+# 4. Web framework
 fastapi
 uvicorn[standard]
 websockets
 python-multipart
-jinja2
 
 # 5. Audio synthesis dependencies (excluding main TTS)
 librosa

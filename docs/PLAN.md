@@ -20,7 +20,7 @@
 | M7 | 페르소나 분석 | ✅ 완료 (2026-06-09) | D15 |
 | M8 | 문서 체계 재구성 | ✅ 완료 (2026-12-05) | D21 |
 | M9 | Gemini 단일 + 서버 키 풀 로테이션 | ✅ 완료 (2026-12-05) | D22 |
-| M10 | 코드 리팩토링 + 결함 수정 | 예정 | D23 |
+| M10 | 코드 리팩토링 + 결함 수정 | ✅ 완료 (2026-12-05) | D23 |
 | M11 | UX 개선 | 예정 | D24 |
 | M12 | 영상/음성 알고리즘 개선 | 예정 | D25 |
 | — | 유지보수 (SadTalker full·H.264, 로고, SetupPage 피드백) | ✅ | D13, D17, D18 |
@@ -77,7 +77,11 @@
 - [x] 9d 프론트 — KeyInput·keyStore·provider 뱃지 제거, Gemini 전송 고지
 - [x] 9e 검증 — 키 풀 단위 테스트 12건 + live 스모크(분석 4.2s·응답 1.1s)
 
-## M10 — 코드 리팩토링 + 결함 수정 (예정 — LOG D23)
+## M10 — 코드 리팩토링 + 결함 수정 ✅ 완료 (2026-12-05, LOG D23)
+- [x] 10a 백엔드 모듈 분리 — compat·persona·tts·avatar·media·pipeline(턴 오케스트레이터)
+- [x] 10b 결함 — `/api/session` 이벤트 루프 블로킹, `/media` 검증, 업로드 크기 제한, `/api/message` 검증, TTL 마지막 활동 기준, WS 이벤트 구동, jinja2 제거 + idle GPU 큐, 얼굴 미검출 422, TTS 실패 즉시 오류, 카카오 머리말 패턴, 내부 예외 문구 차단
+- [x] 10c 프론트 CallPage 분해 — hooks(useWebAudio·useVoiceInput·useJobRunner) + components(VideoStage·ChatLog·VoicePanel·TextInputBar)
+- [x] 10d 검증 — unittest 34, py_compile, npm run build, GPU 스모크, live API E2E, 브라우저 텍스트 흐름 (음성 모드 브라우저 회귀는 미실행)
 
 ## M11 — UX 개선 (예정 — LOG D24)
 

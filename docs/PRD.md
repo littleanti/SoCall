@@ -1,7 +1,7 @@
 # PRD — SoCall (AI 영상통화 말벗)
 
 > **현재 상태 문서**다 — 지금 코드가 만족하는 요구사항과 범위를 적는다. 변경 이력은 [`LOG.md`](./LOG.md), 작업 계획은 [`PLAN.md`](./PLAN.md), 설계·계약은 [`TRD.md`](./TRD.md).
-> 최종 정정: 2026-12-05 (LOG D22 — Gemini 단일 + 서버 키 풀). 요구사항 ID(FR/DR/NFR/A/R)는 코드 주석·보조 문서가 참조하므로 **번호를 바꾸지 않는다**.
+> 최종 정정: 2026-12-05 (LOG D23 — 모듈 분리·입력 경계, 구현 위치 갱신). 요구사항 ID(FR/DR/NFR/A/R)는 코드 주석·보조 문서가 참조하므로 **번호를 바꾸지 않는다**.
 
 ## 0. 문서 인덱스
 
@@ -53,9 +53,9 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 > 각 항목 끝의 *구현*은 현재 코드 위치다.
 
 ### 4.1 세션 & 입력
-- FR-1. 인물 사진(jpg/png)·목소리 샘플(wav/mp3)·대화 내역(텍스트)을 올려 세션을 만든다. *구현: `server.py` `POST /api/session`, `SetupPage.tsx`*
-- FR-2. 세션 생성 직후 사진으로 idle 영상 N개(`IDLE_VIDEO_COUNT=3`)를 만든다. *구현: `session_manager.generate_idle` → `pipeline.generate_idle_videos`*
-- FR-3. 대화 내역으로 통화용 시스템 프롬프트(페르소나)를 만든다 — 분석 성공 시 동적 프롬프트(FR-34), 실패 시 정적 프롬프트(FR-35). *구현: `pipeline.build_call_persona_prompt` / `pipeline.build_persona`*
+- FR-1. 인물 사진(jpg/png)·목소리 샘플(wav/mp3)·대화 내역(텍스트)을 올려 세션을 만든다. 사진 15MB·목소리 30MB를 넘거나 빈 파일이면 이유를 알려 준다(413/400, §D23). *구현: `server.py` `POST /api/session`, `SetupPage.tsx`*
+- FR-2. 세션 생성 직후 사진으로 idle 영상 N개(`IDLE_VIDEO_COUNT=3`)를 만든다. 사진에서 얼굴을 찾지 못하면 세션을 지우고 사진을 바꾸라고 안내한다(422, §D23). *구현: `session_manager.submit_idle`(GPU 큐) → `avatar.generate_idle_videos`*
+- FR-3. 대화 내역으로 통화용 시스템 프롬프트(페르소나)를 만든다 — 분석 성공 시 동적 프롬프트(FR-34), 실패 시 정적 프롬프트(FR-35). *구현: `persona.resolve_persona` → `build_call_persona_prompt` / `build_persona`*
 - FR-4. 시작 화면에 키 입력란을 두지 않는다. 대신 "대화 내역·메시지가 Google Gemini로 전송됨"을 고지한다(DR-1). *구현: `SetupPage.tsx` 고지 문구* (D22에서 BYOK 입력 제거)
 
 ### 4.2 LLM 응답
@@ -65,17 +65,17 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - FR-8. 모든 키가 실패하면 사용자 친화 오류("잠시 후 다시 말씀해 주세요" 등)를 `job.error` → `/api/status`·WS로 전달한다. *구현: `llm.LLMError`, `session_manager._run_pipeline`*
 
 ### 4.3 음성·영상 파이프라인
-- FR-9. 응답 텍스트를 업로드한 목소리로 클로닝 합성한다(XTTS v2, 화자 임베딩 캐시). *구현: `pipeline.synthesize_voice`, `get_speaker_latents`*
-- FR-10. 합성 음성으로 사진을 말하는 영상으로 만든다(SadTalker full 모드, H.264 재인코딩). *구현: `pipeline.animate_avatar`, `_transcode_to_h264`*
-- FR-11. LLM→TTS→SadTalker를 단일 백그라운드 작업으로 직렬 실행하고(GPU `max_workers=1`) 상태를 `pending→processing→done|error`로 관리한다. *구현: `session_manager._run_pipeline`*
+- FR-9. 응답 텍스트를 업로드한 목소리로 클로닝 합성한다(XTTS v2, 화자 임베딩 캐시). *구현: `tts.synthesize_voice`, `get_speaker_latents`*
+- FR-10. 합성 음성으로 사진을 말하는 영상으로 만든다(SadTalker full 모드, H.264 재인코딩). *구현: `avatar.animate_avatar`, `media.transcode_to_h264`*
+- FR-11. LLM→TTS→SadTalker를 단일 백그라운드 작업으로 직렬 실행하고(GPU `max_workers=1`) 상태를 `pending→processing→done|error`로 관리한다. *구현: `pipeline.run_turn`, `session_manager._run_pipeline`*
 
 ### 4.4 실시간 통화 화면
-- FR-12. idle 영상을 더블 버퍼로 끊김 없이 순환 재생한다. *구현: `CallPage` `preloadStandby`/`swapToStandby`*
-- FR-13. 작업이 끝나면 응답 영상을 재생하고 음성은 Web Audio로 동기 재생한다. *구현: `CallPage.playResponse`/`playAudioFromUrl`*
-- FR-14. WebSocket으로 작업 완료를 받고, 소켓이 열려 있지 않으면 폴링(1.5s)으로 폴백한다. *구현: `lib/ws.ts`, `CallPage.pollJobStatus`, `server.py /ws`*
-- FR-15. 영상은 항상 muted 자동재생, AudioContext는 사용자 제스처 안에서 unlock한다(모바일 autoplay 정책). *구현: `CallPage.ensureAudioContext`*
+- FR-12. idle 영상을 더블 버퍼로 끊김 없이 순환 재생한다. *구현: `components/VideoStage`*
+- FR-13. 작업이 끝나면 응답 영상을 재생하고 음성은 Web Audio로 동기 재생한다. *구현: `VideoStage.playResponse`, `hooks/useWebAudio`*
+- FR-14. WebSocket으로 작업 완료를 받고, 소켓이 열려 있지 않으면 폴링(1.5s)으로 폴백한다(열려 있어도 5s 안전 폴링, §D23). 메시지는 500자까지. *구현: `lib/ws.ts`, `hooks/useJobRunner`, `server.py /ws`*
+- FR-15. 영상은 항상 muted 자동재생, AudioContext는 사용자 제스처 안에서 unlock한다(모바일 autoplay 정책). *구현: `useWebAudio.ensureAudioContext`*
 - FR-16. 대화 기록을 표시하고 세션 history를 불러온다. *구현: `CallPage`, `GET /api/history`*
-- FR-17. 통화 상태머신은 useRef 기반 React로 구현하고, 단일 cleanup으로 WS·타이머·blob URL·오디오를 정리한다(StrictMode 이중 마운트 안전). *구현: `CallPage` 마운트 `useEffect`*
+- FR-17. 통화 상태머신은 useRef 기반 React로 구현하고, WS·타이머·blob URL·오디오·인식기를 정리한다(StrictMode 이중 마운트 안전). *구현: 각 훅·`VideoStage`의 cleanup (D23에서 단일 effect를 조각별로 분리)*
 
 ### 4.5 모바일 React UI
 - FR-18. 화면은 라우트 2개 — `/`(SetupPage), `/call/:sessionId`(CallPage). *구현: `App.tsx`*
@@ -90,10 +90,10 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 ### 4.7 음성 대화 모드
 > STT는 **브라우저 Web Speech API**(결정 A, 2026-06-10). 인식 텍스트만 기존 `/api/message`로 보내므로 백엔드 변경이 없다. 상세 계약은 TRD §11, 장애 대응은 `VOICE_TROUBLESHOOTING.md`.
 
-- FR-24. 통화 화면에서 음성/텍스트 입력 모드를 토글한다. 미지원 브라우저는 토글을 숨기고, 비보안 접속(`http://<LAN IP>`)이면 이유를 안내한다. *구현: `CallPage` `enableVoiceMode`/`enableTextMode`, `speech.getSpeechSupport`*
+- FR-24. 통화 화면에서 음성/텍스트 입력 모드를 토글한다. 미지원 브라우저는 토글을 숨기고, 비보안 접속(`http://<LAN IP>`)이면 이유를 안내한다. *구현: `useVoiceInput.enableVoice`/`enableText`, `VoicePanel.ModeToggle`, `speech.getSpeechSupport`*
 - FR-25. 사용자가 말을 멈추면 인식을 자동 종료하고 응답 생성을 시작한다(턴테이킹). *구현: `speech.ts` `continuous=false`*
 - FR-26. 응답 영상이 끝나면 자동으로 다시 듣는다. 무발화가 8회 이어지면 텍스트 모드로 돌아가며, 3회째부터 마이크 점검 힌트를 보인다. *구현: `handleResponseEnded`, `MAX_SILENT_CYCLES`, `SILENT_HINT_CYCLES`*
-- FR-27. 듣는 중(마이크 펄스)·인식 중 텍스트(라이브 자막)·안내 문구를 보인다. *구현: `CallPage` `listening`/`interimText`/`voiceHint`*
+- FR-27. 듣는 중(마이크 펄스)·인식 중 텍스트(라이브 자막)·안내 문구를 보인다. *구현: `components/VoicePanel`*
 - FR-28. half-duplex — 작업 진행·응답 재생 중엔 마이크를 끈다. 권한 거부·network·장치 없음 같은 회복 불가 오류는 즉시 텍스트 모드로 전환하고 원인을 안내한다. *구현: `startListening` 가드, `FATAL_SPEECH_ERRORS`, `fallbackToText`*
 
 ### 4.8 대화 내역 기반 페르소나 분석
@@ -101,12 +101,12 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 
 - FR-29. 대화 내역은 textarea 붙여넣기 또는 `.txt` 첨부로 넣는다(카카오톡 export 머리말 자동 정리, 말미 6000자). *구현: `SetupPage`, `lib/chatFile.ts`*
 - FR-30. 상대방 이름(`name`, 필수)과 나의 이름(`my_name`, 선택)을 받는다. `name`=아바타가 연기할 인물, `my_name`=노인 사용자(호칭). *구현: `SetupPage`, `/api/session`*
-- FR-31. 대화에서 상대방(과 선택적으로 사용자)의 페르소나 11개 필드(persora `PERSONA_FIELDS`)를 분석한다 — 특히 경어 수준·어미와 문장 길이. *구현: `pipeline.analyze_persona`*
-- FR-32. 분석은 같은 Gemini 키 풀로 무상태 1-shot 호출한다(JSON 모드 `responseMimeType=application/json` + JSON 강제 system 프롬프트). *구현: `pipeline.analyze_persona` → `llm.GeminiClient.generate(json_mode=True)`*
+- FR-31. 대화에서 상대방(과 선택적으로 사용자)의 페르소나 11개 필드(persora `PERSONA_FIELDS`)를 분석한다 — 특히 경어 수준·어미와 문장 길이. *구현: `persona.analyze_persona`*
+- FR-32. 분석은 같은 Gemini 키 풀로 무상태 1-shot 호출한다(JSON 모드 `responseMimeType=application/json` + JSON 강제 system 프롬프트). *구현: `persona.analyze_persona` → `llm.GeminiClient.generate(json_mode=True)`*
 - FR-33. `my_name`이 있으면 이중 분석(`{other_persona, my_persona}`), 없으면 단일 분석(평면). *구현: `build_persona_analysis_prompt`*
 - FR-34. 분석 결과로 통화 프롬프트를 만든다(말투 요약 + 2문장 이내·따뜻함·TTS 친화(이모지·괄호 금지)·`my_name` 호명·AI 비공개·지어내기 금지). *구현: `build_call_persona_prompt`*
-- FR-35. 분석 실패·JSON 파싱 실패·최소 유효성 미달이면 정적 `build_persona`로 폴백하고, `/api/session`은 항상 200 + `session_id`를 돌려준다. *구현: `session_manager.create_session`*
-- FR-36. `<think>` 블록·코드펜스·설명이 섞인 출력에서도 JSON을 추출한다. *구현: `pipeline.extract_json`*
+- FR-35. 분석 실패·JSON 파싱 실패·최소 유효성 미달이면 정적 `build_persona`로 폴백하고, `/api/session`은 분석 때문에 실패하지 않는다(200 + `session_id`; 얼굴 미검출·업로드 오류는 FR-1/FR-2). *구현: `persona.resolve_persona`*
+- FR-36. `<think>` 블록·코드펜스·설명이 섞인 출력에서도 JSON을 추출한다. *구현: `persona.extract_json`*
 - FR-37. `/api/session` 응답에는 분석 메타(`persona_analyzed`)만 싣는다 — 페르소나 요약·어휘 인용·대화 원문은 싣지 않는다. *구현: `server.py`*
 
 ## 5. 데이터 & 프라이버시 (DR)

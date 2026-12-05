@@ -24,6 +24,13 @@ SADTALKER_PREPROCESS = "full"
 FASTAPI_HOST = "0.0.0.0"
 FASTAPI_PORT = 8000
 
+# === 세션·입력 한도 (TRD §3.4 / §9, LOG D23) ===
+SESSION_TTL_S = 3600                    # 마지막 활동 후 이 시간이 지나면 세션 삭제(작업 중이면 보류)
+SESSION_CLEANUP_INTERVAL_S = 600        # 만료 검사 주기
+MAX_PHOTO_BYTES = 15 * 1024 * 1024      # 사진 업로드 상한
+MAX_AUDIO_BYTES = 30 * 1024 * 1024      # 목소리 샘플 업로드 상한
+MAX_MESSAGE_CHARS = 500                 # 통화 메시지 1건 상한 (프론트 입력창 maxLength 와 동일)
+
 # === LLM 설정 (Gemini 단일 + 서버 키 풀 로테이션, TRD §4 / LOG D22) ===
 # 비밀값은 backend/.env 에 둔다(.gitignore 대상). 형식은 backend/.env.example 참고.
 try:

@@ -12,19 +12,27 @@
 ```
 SoCall/
 ├── backend/            # Python 백엔드 소스 (FastAPI)
-│   ├── server.py           # FastAPI 서버 진입점 (REST/WS + React dist 서빙)
-│   ├── config.py           # 경로 및 모델 설정값 (DIST_DIR 포함)
-│   ├── pipeline.py         # AI 파이프라인 (LLM + TTS + SadTalker)
-│   ├── session_manager.py  # 세션 및 백그라운드 작업 관리
+│   ├── server.py           # FastAPI 서버 진입점 (REST/WS + React dist 서빙, 입력 검증)
+│   ├── session_manager.py  # 세션·작업 상태, GPU 단일 큐, 완료 이벤트, 만료 정리
+│   ├── pipeline.py         # 한 턴 오케스트레이터 run_turn (LLM → TTS → 영상)
+│   ├── llm.py              # Gemini REST 클라이언트 + 키 풀 로테이션
+│   ├── persona.py          # 대화 내역 파싱·페르소나 분석·통화 프롬프트 (torch 무의존)
+│   ├── tts.py              # XTTS v2 목소리 복제 (첫 사용 시 로드)
+│   ├── avatar.py           # SadTalker 토킹헤드·idle 영상 (첫 사용 시 로드)
+│   ├── media.py            # ffmpeg 재인코딩
+│   ├── compat.py           # PyTorch 2.11+ 호환 패치
+│   ├── config.py           # 경로·모델·한도 설정값 (+ backend/.env)
+│   ├── tests/              # unittest (llm·persona·server, GPU 불필요)
 │   └── requirements.txt    # Python 의존성
 ├── frontend/           # React 18 + TS + Vite + Tailwind SPA
 │   ├── index.html
 │   ├── package.json
 │   ├── vite.config.ts      # base:'/', dev proxy(/api·/media·/ws → :8000)
 │   ├── src/
-│   │   ├── routes/         # SetupPage(업로드), CallPage(통화 상태머신 + 음성 모드)
+│   │   ├── routes/         # SetupPage(업로드), CallPage(통화 화면 조립)
+│   │   ├── hooks/          # useJobRunner(WS+폴링), useVoiceInput(음성 루프), useWebAudio
 │   │   ├── lib/            # api.ts, ws.ts, speech.ts(음성 인식), chatFile.ts
-│   │   ├── components/     # Toast
+│   │   ├── components/     # VideoStage, ChatLog, VoicePanel, TextInputBar, Toast
 │   │   └── types/          # speech.d.ts (Web Speech API ambient 타입)
 │   └── dist/               # 빌드 산출물 — FastAPI가 서빙 (gitignored, 항상 빌드)
 ├── assets/             # 샘플 데이터
@@ -42,10 +50,13 @@ SoCall/
 
 | 파일 | 역할 |
 |------|------|
-| `backend/server.py` | FastAPI 웹 서버. REST API, WebSocket 실시간 알림, 미디어 서빙, React `dist/` 정적 서빙 + SPA 딥링크 폴백 |
-| `backend/config.py` | 모든 경로(`SESSION_DIR`, `SADTALKER_DIR`, `DIST_DIR` 등)와 모델/서버 설정 집중 관리 |
-| `backend/pipeline.py` | UI에 의존하지 않는 순수 AI 파이프라인. 대화 내역 기반 페르소나 분석(`analyze_persona` / `build_call_persona_prompt` / `parse_kakao_chat_tail`), LLM 응답 생성(Gemini 기본 + Ollama 폴백), TTS 음성 합성, SadTalker 영상 생성, idle 영상 생성 담당. 모든 모델을 싱글턴으로 캐싱 |
-| `backend/session_manager.py` | 세션 생명주기 관리. ThreadPoolExecutor(max_workers=1)로 GPU 작업 직렬화, 만료 세션 자동 정리 |
+| `backend/server.py` | FastAPI 웹 서버. REST API, WebSocket 완료 푸시, 미디어 서빙(sid·파일명 검증), 업로드 크기 제한, React `dist/` 정적 서빙 + SPA 딥링크 폴백. 블로킹 작업은 이벤트 루프 밖에서 실행 |
+| `backend/session_manager.py` | 세션 생명주기. GPU 단일 큐(`max_workers=1`)로 idle 생성·응답 턴 직렬화, 작업 상태가 바뀌면 리스너(WS 푸시) 호출, 마지막 활동 기준 만료(작업 중이면 보류) |
+| `backend/pipeline.py` | 한 턴 오케스트레이터 `run_turn(on_stage)` — `llm` → `tts` → `avatar`. UI 무의존, 실패는 예외 |
+| `backend/llm.py` | Gemini REST 호출 + 서버 키 풀 로테이션(429·타임아웃·5xx 시 다음 키) |
+| `backend/persona.py` | 카카오톡 대화 파싱, 페르소나 분석(`analyze_persona`), 통화 프롬프트(`build_call_persona_prompt`), 진입점 `resolve_persona`(실패 시 정적 폴백) |
+| `backend/tts.py` · `avatar.py` · `media.py` · `compat.py` | XTTS v2 합성 / SadTalker 영상·idle / ffmpeg H.264 / PyTorch 호환 패치. 무거운 라이브러리는 첫 사용 때 import |
+| `backend/config.py` | 모든 경로(`SESSION_DIR`, `SADTALKER_DIR`, `DIST_DIR` 등)와 모델·서버·한도 설정 집중 관리 |
 | `frontend/` | React 18 + TS + Vite + Tailwind 모바일 SPA. `npm run build` 산출물(`frontend/dist/`)을 FastAPI가 서빙 |
 
 ## 기술 스택
@@ -55,7 +66,7 @@ SoCall/
 | 서버 | FastAPI + Uvicorn (React `dist/` 정적 서빙 포함) |
 | 프론트엔드 | React 18 + TypeScript + Vite + Tailwind (모바일 SPA) |
 | 실시간 통신 | WebSocket (폴링 fallback) |
-| LLM | **Google Gemini `gemini-3.1-flash-lite`** — 서버 `backend/.env`의 키 풀을 429·타임아웃·5xx 시 로테이션 (`backend/llm.py`, REST 직접 호출) (`langchain-google-genai` + `langchain-ollama`) |
+| LLM | **Google Gemini `gemini-3.1-flash-lite`** — 서버 `backend/.env`의 키 풀을 429·타임아웃·5xx 시 로테이션 (`backend/llm.py`, REST 직접 호출) |
 | STT (음성 입력) | 브라우저 Web Speech API (`webkitSpeechRecognition`, ko-KR) — 통화 중 음성/텍스트 토글, 백엔드 무변경·미지원 시 텍스트 폴백 |
 | TTS | Coqui TTS (`xtts_v2` multilingual, 음성 클로닝) |
 | 토킹헤드 | SadTalker (사진 + 음성 → 입 움직이는 영상) |
@@ -118,17 +129,17 @@ SoCall/
 │  ┌──────────────────────────────────────────────────────┐   │
 │  │  POST /api/message → 백그라운드 파이프라인 시작      │   │
 │  │                                                      │   │
-│  │  Step 1: LLM 텍스트 생성 (pipeline.py)               │   │
+│  │  Step 1: LLM 텍스트 생성 (llm.py)                    │   │
 │  │  - 페르소나 시스템 프롬프트 + 최근 10턴 대화         │   │
 │  │  - Gemini(키 풀 로테이션) → 응답                     │   │
 │  │           │                                          │   │
 │  │           ▼                                          │   │
-│  │  Step 2: TTS 음성 합성 (pipeline.py)                 │   │
+│  │  Step 2: TTS 음성 합성 (tts.py)                      │   │
 │  │  - XTTS v2 음성 클로닝                               │   │
 │  │  - 응답 텍스트 + ref_audio.wav → response.wav        │   │
 │  │           │                                          │   │
 │  │           ▼                                          │   │
-│  │  Step 3: SadTalker 영상 생성 (pipeline.py)           │   │
+│  │  Step 3: SadTalker 영상 생성 (avatar.py)             │   │
 │  │  - source.jpg + response.wav → response.mp4          │   │
 │  │  - 소스 이미지 3DMM 캐싱 (동일 이미지 재처리 생략)   │   │
 │  └──────────┬───────────────────────────────────────────┘   │
@@ -146,16 +157,16 @@ SoCall/
 
 ### 모델 싱글턴 로딩 및 캐싱
 
-`pipeline.py`는 모든 AI 모델과 전처리 결과를 전역 싱글턴으로 캐싱하여 응답 속도를 최적화합니다:
+모델과 전처리 결과는 모듈별 싱글턴으로 캐싱합니다(첫 사용 시 로드 — 서버 import 는 torch 없이 약 1초):
 
-- `get_tts_model()` — XTTS v2를 CUDA/CPU 디바이스에 한 번만 로드
+- `tts.get_tts_model()` — XTTS v2를 CUDA/CPU 디바이스에 한 번만 로드
 - `llm.get_client()` — Gemini 키 풀 클라이언트를 한 번만 생성(스레드 안전)
-- `get_sadtalker_models()` — SadTalker 3개 모델(CropAndExtract, Audio2Coeff, AnimateFromCoeff)을 한 번만 로드 (직접 import, subprocess 미사용)
+- `avatar.get_sadtalker_models()` — SadTalker 3개 모델(CropAndExtract, Audio2Coeff, AnimateFromCoeff)을 한 번만 로드 (직접 import, subprocess 미사용)
 - `_source_image_cache` — 소스 이미지의 3DMM 전처리 결과를 영구 캐시 디렉토리에 저장하여 동일 이미지에 대해 얼굴 검출 생략
 
 ### 호환성 패치
 
-`pipeline.py`는 PyTorch 2.11+ 환경에서의 호환성을 위해 두 가지 패치를 적용합니다:
+`compat.apply()`는 TTS·SadTalker를 import 하기 직전에 PyTorch 2.11+ 호환 패치 두 가지를 적용합니다:
 
 - `torch.load` — TTS 0.22.0이 `weights_only=True`를 지원하지 않아 `weights_only=False`로 강제
 - `torchaudio.load` — torchaudio 2.11+의 TorchCodec 의존성 대신 `soundfile` 기반으로 대체
@@ -166,12 +177,12 @@ SoCall/
 
 | 메서드 | 경로 | 설명 |
 |--------|------|------|
-| `POST` | `/api/session` | 세션 생성 (사진, 음성, 대화내역 업로드, `name` 상대방 이름, 선택적 `my_name`). 응답에 `persona_analyzed`(bool)·`persona_provider`(enum\|null) 포함 |
+| `POST` | `/api/session` | 세션 생성 (사진, 음성, 대화내역 업로드, `name` 상대방 이름, 선택적 `my_name`). 응답에 `persona_analyzed`(bool) 포함. 사진 15MB·목소리 30MB 상한(413), 얼굴 미검출 422 |
 | `GET` | `/api/idle/{session_id}` | idle 영상 URL 목록 |
-| `POST` | `/api/message` | 사용자 메시지 전송 → 파이프라인 시작 |
+| `POST` | `/api/message` | 사용자 메시지 전송(최대 500자) → GPU 큐에 응답 턴 등록 |
 | `GET` | `/api/status/{session_id}/{job_id}` | 작업 상태 폴링 |
 | `GET` | `/api/history/{session_id}` | 대화 기록 조회 |
-| `GET` | `/media/{session_id}/{filename}` | 미디어 파일 서빙 (mp4, wav) |
+| `GET` | `/media/{session_id}/{filename}` | 미디어 파일 서빙 (mp4, wav, jpg — sid·파일명 형식 검증) |
 | `WS` | `/ws/{session_id}` | WebSocket 실시간 작업 완료 알림 |
 | `GET` | `/{full_path:path}` | React SPA 서빙 + 딥링크 폴백 (`frontend/dist/index.html`) |
 
@@ -272,6 +283,9 @@ npm run dev
 | `IDLE_VIDEO_COUNT` | `3` | 생성할 idle 영상 수 |
 | `IDLE_DURATION_SEC` | `3.0` | idle 영상 길이 (초) |
 | `NOISE_AMPLITUDE` | `0.002` | idle용 화이트노이즈 진폭 |
+| `SESSION_TTL_S` | `3600` | 마지막 활동 후 세션 보관 시간(작업 중이면 보류) |
+| `MAX_PHOTO_BYTES` / `MAX_AUDIO_BYTES` | `15MB` / `30MB` | 업로드 상한 |
+| `MAX_MESSAGE_CHARS` | `500` | 통화 메시지 1건 상한 |
 
 ## 라이선스
 
