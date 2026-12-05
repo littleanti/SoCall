@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import threading
+import uuid
 from collections import OrderedDict
 from time import strftime
 
@@ -22,7 +23,7 @@ import compat
 from config import (
     SADTALKER_DIR, SADTALKER_CHECKPOINT_DIR, SADTALKER_RESULT_DIR, SADTALKER_PREPROCESS,
     OUTPUT_DIR, IDLE_DURATION_SEC, NOISE_AMPLITUDE, SADTALKER_BATCH_SIZE, SADTALKER_ENHANCER,
-    FAST_RENDER, RENDER_FRAME_STEP,
+    FAST_RENDER, RENDER_FRAME_STEP, IDLE_VIDEO_COUNT, IDLE_SWAY_YAW, IDLE_SWAY_PITCH, IDLE_SWAY_ROLL,
 )
 from media import make_palindrome_loop, transcode_to_h264
 import render
@@ -60,6 +61,15 @@ def _sadtalker_modules():
             if _st is None:
                 _st = _import_sadtalker()
     return _st or None
+
+
+def fast_render_unavailable() -> bool:
+    """SadTalker 모듈을 이미 불러왔는데 고속 경로를 쓸 수 없으면 True(설치 없음·keypoint_transformation import 실패).
+
+    import 하지 않는다 — 요청 스레드(start_call)에서 부른다. 아직 안 불러왔으면 모르는 것이라 False.
+    """
+    st = _st
+    return st is False or (isinstance(st, dict) and st.get("keypoint_transformation") is None)
 
 
 def _import_sadtalker():
@@ -169,13 +179,38 @@ def _render_source(models, st, pic_path: str, first_coeff_path: str, crop_pic_pa
     return value
 
 
+def _source_3dmm(preprocess_model, pic_path: str, work_dir: str):
+    """소스 사진 3DMM 전처리 → (first_coeff_path, crop_pic_path, crop_info). 같은 사진이면 LRU 캐시에서.
+
+    Raises:
+        FaceNotFoundError: 사진에서 얼굴을 찾지 못함.
+    """
+    cached = _get_source_cache(pic_path)
+    if cached is not None:
+        return cached
+    first_frame_dir = os.path.join(work_dir, "first_frame_dir")
+    os.makedirs(first_frame_dir, exist_ok=True)
+    first_coeff_path, crop_pic_path, crop_info = preprocess_model.generate(
+        pic_path, first_frame_dir, SADTALKER_PREPROCESS, source_image_flag=True, pic_size=256
+    )
+    if first_coeff_path is None:
+        raise FaceNotFoundError("사진에서 얼굴을 찾지 못했어요. 정면 얼굴이 잘 보이는 사진을 올려 주세요.")
+
+    # 사진 옆(세션 폴더)에 보관 — 세션이 지워지면 함께 지워진다
+    cache_dir = os.path.join(os.path.dirname(pic_path), "_3dmm")
+    os.makedirs(cache_dir, exist_ok=True)
+    value = (shutil.copy2(first_coeff_path, cache_dir), shutil.copy2(crop_pic_path, cache_dir), crop_info)
+    _put_source_cache(pic_path, value)
+    return value
+
+
 def animate_avatar(source_image: str, driven_audio: str, output_path: str | None = None,
                    frame_step: int = RENDER_FRAME_STEP) -> str:
     """사진(source_image)을 음성(driven_audio)에 맞춰 말하게 한 mp4 경로를 돌려준다.
 
     고속 경로(render.py, LOG D30)를 먼저 쓰고, 실패하면 기존 SadTalker 경로로 폴백한다(`SOCALL_FAST_RENDER=0` 이면 항상 기존 경로).
-    frame_step 은 고속 경로에서만 쓴다(N프레임마다 하나만 생성). 응답·idle 영상 모두 여기를 거치므로
-    기본값 RENDER_FRAME_STEP 은 두 영상에 같이 걸린다(generate_idle_videos 도 이 함수를 부른다).
+    frame_step 은 고속 경로에서만 쓴다(N프레임마다 하나만 생성). 기본값 RENDER_FRAME_STEP 은 idle 루프에도
+    같이 걸린다(generate_idle_videos 는 render_video 를 같은 값으로 부르고, 예전 방식 폴백은 이 함수를 부른다).
 
     Raises:
         AvatarError: SadTalker 미설치·체크포인트 없음·얼굴 미검출·실행 실패.
@@ -211,25 +246,7 @@ def animate_avatar(source_image: str, driven_audio: str, output_path: str | None
         save_dir = os.path.join(SADTALKER_RESULT_DIR, strftime("%Y_%m_%d_%H.%M.%S"))
         os.makedirs(save_dir, exist_ok=True)
 
-        # 소스 이미지 3DMM 전처리 (LRU 캐시 — 같은 사진이면 재사용)
-        cached = _get_source_cache(pic_path)
-        if cached is None:
-            first_frame_dir = os.path.join(save_dir, "first_frame_dir")
-            os.makedirs(first_frame_dir, exist_ok=True)
-            first_coeff_path, crop_pic_path, crop_info = preprocess_model.generate(
-                pic_path, first_frame_dir, SADTALKER_PREPROCESS, source_image_flag=True, pic_size=256
-            )
-            if first_coeff_path is None:
-                raise FaceNotFoundError("사진에서 얼굴을 찾지 못했어요. 정면 얼굴이 잘 보이는 사진을 올려 주세요.")
-
-            # 사진 옆(세션 폴더)에 보관 — 세션이 지워지면 함께 지워진다
-            cache_dir = os.path.join(os.path.dirname(pic_path), "_3dmm")
-            os.makedirs(cache_dir, exist_ok=True)
-            first_coeff_path = shutil.copy2(first_coeff_path, cache_dir)
-            crop_pic_path = shutil.copy2(crop_pic_path, cache_dir)
-            _put_source_cache(pic_path, (first_coeff_path, crop_pic_path, crop_info))
-        else:
-            first_coeff_path, crop_pic_path, crop_info = cached
+        first_coeff_path, crop_pic_path, crop_info = _source_3dmm(preprocess_model, pic_path, save_dir)
 
         final_path = output_path or (save_dir + ".mp4")
         os.makedirs(os.path.dirname(os.path.abspath(final_path)), exist_ok=True)
@@ -282,9 +299,12 @@ def animate_avatar(source_image: str, driven_audio: str, output_path: str | None
 # Idle 영상
 # ──────────────────────────────────────────────
 
+LEGACY_IDLE_SEC = 3.0   # 예전 방식 폴백은 검증된 예전 길이 그대로 — 잡음 구동은 길수록 떨림만 길고 기존 경로에선 느리다
+
+
 def generate_near_silent_wav(
     output_path: str,
-    duration_sec: float = IDLE_DURATION_SEC,
+    duration_sec: float = LEGACY_IDLE_SEC,
     amplitude: float = NOISE_AMPLITUDE,
     sample_rate: int = 16000,
     seed: int = 0,
@@ -297,23 +317,71 @@ def generate_near_silent_wav(
     return output_path
 
 
-def generate_idle_videos(source_image: str, output_dir: str, count: int = 3, on_video=None) -> list[str]:
-    """seed 가 다른 무음 WAV 로 미세하게 다른 idle 영상 count 개를 만든다.
+def _render_idle_loop(st: dict, source_image: str, video_path: str) -> None:
+    """음성 없이 만든 계수로 한 개짜리 주기 루프(무음 mp4)를 고속 경로로 그린다 (LOG D31). 실패하면 예외."""
+    models = get_sadtalker_models()
+    if models is None:
+        raise AvatarError("SadTalker 모델 로딩에 실패했습니다.")
+    pic_path = os.path.abspath(source_image)
+    work_dir = os.path.join(SADTALKER_RESULT_DIR, f"idle_{uuid.uuid4().hex[:8]}")   # 3DMM 캐시가 없을 때만 쓴다
+    try:
+        first_coeff_path, crop_pic_path, crop_info = _source_3dmm(models["preprocess"], pic_path, work_dir)
+        source = _render_source(models, st, pic_path, first_coeff_path, crop_pic_path, crop_info)
+        coeff = render.idle_coeff(models, st, source, first_coeff_path, IDLE_DURATION_SEC,
+                                  yaw=IDLE_SWAY_YAW, pitch=IDLE_SWAY_PITCH, roll=IDLE_SWAY_ROLL,
+                                  frame_step=RENDER_FRAME_STEP)
+        render.render_video(models, st, source, coeff, None, video_path, frame_step=RENDER_FRAME_STEP)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
+
+def _legacy_idle_video(source_image: str, output_dir: str, i: int) -> str:
+    """예전 방식 idle(LOG D25) — 저진폭 잡음 wav 로 말하게 한 3초 영상 + 역방향을 붙인 팰린드롬."""
+    wav_path = os.path.join(output_dir, f"idle_{i}.wav")
+    generate_near_silent_wav(wav_path, duration_sec=LEGACY_IDLE_SEC, seed=i * 42)
+    forward = os.path.join(output_dir, f"idle_{i}_fwd.mp4")
+    video_path = os.path.join(output_dir, f"idle_{i}.mp4")
+    animate_avatar(source_image, wav_path, output_path=forward)
+    # 정방향 + 역방향 → 반복 재생해도 마지막 프레임이 첫 프레임으로 이어진다 (LOG D25). 실패하면 정방향만.
+    if make_palindrome_loop(forward, video_path):
+        os.remove(forward)
+    else:
+        os.replace(forward, video_path)
+    return video_path
+
+
+def generate_idle_videos(source_image: str, output_dir: str, count: int = IDLE_VIDEO_COUNT, on_video=None,
+                         fallback: bool = True, legacy_paths: list | None = None) -> list[str]:
+    """idle 영상 count 개(idle_{i}.mp4)를 만든다 — 음성 없이 만든 계수로 그린 한 개짜리 주기 루프(LOG D31).
+
+    고속 경로가 꺼졌거나(import 실패 포함) 새 방식이 실패하면 그 영상은 예전 방식(잡음 + 팰린드롬)으로 만든다.
+    fallback=False 면 예전 방식으로 가지 않고 예외를 낸다 — 예전 idle 을 가진 연락처를 다시 만들 때, 예전 방식으로
+    다시 만드는 것은 의미가 없다(실패하면 예전 것을 그대로 쓴다).
+    legacy_paths 에 list 를 주면 예전 방식으로 만든 영상 경로를 거기에 넣는다 — 호출부가 판(idle_version)을 정한다.
     on_video(done_count) 는 영상 하나가 끝날 때마다 불린다(준비 화면 진행률, LOG D24).
     """
+    st = _sadtalker_modules()
+    fast = FAST_RENDER and st is not None and st.get("keypoint_transformation") is not None
     idle_videos = []
     for i in range(count):
-        wav_path = os.path.join(output_dir, f"idle_{i}.wav")
-        generate_near_silent_wav(wav_path, seed=i * 42)
-        forward = os.path.join(output_dir, f"idle_{i}_fwd.mp4")
         video_path = os.path.join(output_dir, f"idle_{i}.mp4")
-        animate_avatar(source_image, wav_path, output_path=forward)
-        # 정방향 + 역방향 → 반복 재생해도 마지막 프레임이 첫 프레임으로 이어진다 (LOG D25). 실패하면 정방향만.
-        if make_palindrome_loop(forward, video_path):
-            os.remove(forward)
-        else:
-            os.replace(forward, video_path)
+        made = False
+        if fast:
+            try:
+                _render_idle_loop(st, source_image, video_path)
+                made = True
+            except FaceNotFoundError:   # 예전 방식도 같은 사진이라 똑같이 실패한다
+                raise
+            except Exception:
+                if not fallback:
+                    raise
+                logger.exception("idle loop render failed — falling back to the noise + palindrome clip")
+        if not made:
+            if not fallback:
+                raise AvatarError("고속 렌더 경로를 쓸 수 없어 idle 루프를 만들지 못했어요")
+            _legacy_idle_video(source_image, output_dir, i)
+            if legacy_paths is not None:
+                legacy_paths.append(video_path)
         idle_videos.append(video_path)
         if on_video is not None:
             on_video(len(idle_videos))

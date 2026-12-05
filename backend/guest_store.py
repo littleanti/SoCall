@@ -77,6 +77,8 @@ class Contact:
     persona_fields: dict | None = None   # 분석된 other_persona (응답에 싣지 않는다)
     idle_done: int = 0
     idle_total: int = IDLE_VIDEO_COUNT
+    idle_version: int = 1   # 대기 영상을 만든 방식의 판(config.IDLE_VERSION) — 낮으면 다음 통화 때 다시 만든다(LOG D31)
+    idle_migrate_failures: int = 0   # 새 방식으로 다시 만들기가 잇달아 실패한 횟수 — 상한에 닿으면 더 시도하지 않는다
     # ── 메모리 전용 (디스크·응답 미기록) ──
     runtime_prompt: str | None = field(default=None, repr=False)   # 이번 프로세스에서 만든 프롬프트(원문 폴백 포함)
     deleted: bool = False
@@ -108,7 +110,8 @@ class Contact:
             "created_at": self.created_at, "last_called_at": self.last_called_at, "call_count": self.call_count,
             "state": self.state, "error": self.error,
             "persona_done": self.persona_done, "persona_analyzed": self.persona_analyzed,
-            "persona_fields": self.persona_fields,
+            "persona_fields": self.persona_fields, "idle_version": self.idle_version,
+            "idle_migrate_failures": self.idle_migrate_failures,
         }
 
     def public(self) -> dict:
@@ -135,6 +138,8 @@ class Contact:
             error=data.get("error"),
             persona_done=bool(data.get("persona_done")), persona_analyzed=bool(data.get("persona_analyzed")),
             persona_fields=fields if isinstance(fields, dict) else None,
+            idle_version=int(data.get("idle_version") or 1),   # D31 이전 파일에는 없다 — 예전 방식(1)
+            idle_migrate_failures=int(data.get("idle_migrate_failures") or 0),
         )
 
 

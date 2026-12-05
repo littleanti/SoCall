@@ -152,6 +152,139 @@ class EncoderArgsTests(unittest.TestCase):
                 self.assertIn("yuv420p", a)
 
 
+class IdleMotionTests(unittest.TestCase):
+    """idle 루프 머리 흔들림 — 처음·끝 쉬는 구간, 진폭 한계, 길이 (LOG D31)."""
+
+    AMP = {"yaw": 0.04, "pitch": 0.02, "roll": 0.01}
+    COLUMN = {"pitch": 0, "yaw": 1, "roll": 2}   # 3DMM 각도 순서
+
+    def test_shape_and_dtype(self):
+        m = render.idle_motion(200, 10, **self.AMP)
+        self.assertEqual(m.shape, (200, 3))
+        self.assertEqual(m.dtype, np.float32)
+
+    def test_hold_frames_at_both_ends_are_exactly_zero_so_first_equals_last(self):
+        m = render.idle_motion(200, 10, **self.AMP)
+        self.assertFalse(m[:11].any())     # t ≤ hold
+        self.assertFalse(m[-10:].any())    # t ≥ total − hold
+        np.testing.assert_array_equal(m[0], m[-1])
+
+    def test_each_angle_stays_within_its_amplitude_and_actually_moves(self):
+        m = render.idle_motion(200, 10, **self.AMP)
+        for name, amp in self.AMP.items():
+            with self.subTest(angle=name):
+                peak = float(np.abs(m[:, self.COLUMN[name]]).max())
+                self.assertLessEqual(peak, amp + 1e-7)
+                self.assertGreater(peak, 0.3 * amp)
+
+    def test_leaves_rest_pose_smoothly(self):
+        """쉬는 구간 바로 뒤 프레임은 거의 0 — sin² 창이라 출발·도착에서 튀지 않는다."""
+        m = render.idle_motion(200, 10, **self.AMP)
+        self.assertLess(float(np.abs(m[11]).max()), 0.01 * max(self.AMP.values()))
+        self.assertLess(float(np.abs(m[189]).max()), 0.01 * max(self.AMP.values()))
+
+    def test_zero_amplitude_is_all_zero(self):
+        self.assertFalse(render.idle_motion(200, 10, 0.0, 0.0, 0.0).any())
+
+    def test_loop_too_short_for_hold_is_all_zero_with_right_length(self):
+        for total in (0, 5, 20):
+            with self.subTest(total=total):
+                m = render.idle_motion(total, 10, **self.AMP)
+                self.assertEqual(m.shape, (total, 3))
+                self.assertFalse(m.any())
+
+
+class BlinkRatioTests(unittest.TestCase):
+    def test_blinks_are_placed_at_given_starts_and_zero_elsewhere(self):
+        r = render.blink_ratio(200, [55, 135])
+        self.assertEqual(r.shape, (200,))
+        np.testing.assert_allclose(r[55:60], render.IDLE_BLINK)
+        np.testing.assert_allclose(r[135:140], render.IDLE_BLINK)
+        mask = np.ones(200, bool)
+        mask[55:60] = mask[135:140] = False
+        self.assertFalse(r[mask].any())
+
+    def test_blinks_that_do_not_fit_are_skipped(self):
+        r = render.blink_ratio(200, [-1, 196, 300])
+        self.assertFalse(r.any())
+
+    def test_blink_ending_exactly_at_the_last_frame_is_kept(self):
+        r = render.blink_ratio(200, [195])
+        np.testing.assert_allclose(r[195:], render.IDLE_BLINK)
+
+
+class BlinkStartsTests(unittest.TestCase):
+    """깜빡임 자리 — render_video 가 step 프레임마다 하나만 만들므로 최고점을 생성 프레임에 맞춘다."""
+
+    def test_step_one_keeps_the_original_positions(self):
+        self.assertEqual(render.blink_starts(200, 1), [55, 135])
+
+    def test_peak_lands_on_a_generated_frame_for_steps_one_to_six(self):
+        hold = render.IDLE_HOLD_FRAMES
+        for step in range(1, 7):
+            with self.subTest(step=step):
+                starts = render.blink_starts(200, step)
+                self.assertEqual(len(starts), 2)                                   # 둘 다 남는다
+                ratio = render.blink_ratio(200, starts)
+                peaks = np.flatnonzero(ratio == 1.0)
+                self.assertEqual(len(peaks), 2)
+                self.assertTrue(all(p % step == 0 for p in peaks))                # 최고점 = 생성 프레임
+                self.assertFalse(ratio[:hold].any() or ratio[200 - hold:].any())   # 쉬는 구간에는 없다
+
+    def test_blinks_touching_the_hold_frames_are_dropped(self):
+        self.assertEqual(render.blink_starts(30, 1), [])   # 짧은 루프 — 8, 20 은 쉬는 구간(0~9, 20~29)에 걸린다
+
+
+class IdleCoeffTests(unittest.TestCase):
+    """render.idle_coeff — SadTalker get_data·audio2exp 는 가짜, 조립만 본다 (LOG D31)."""
+
+    def setUp(self):
+        self.T = 200
+        self.source = mock.Mock(coeff=np.arange(73, dtype=np.float32))
+        self.get_data = mock.Mock(return_value={"num_frames": self.T, "ratio_gt": torch.rand(1, self.T, 1)})
+        self.seen = {}
+
+        def fake_test(batch):
+            self.seen["ratio"] = batch["ratio_gt"].clone()
+            return {"exp_coeff_pred": torch.full((1, self.T, 64), 0.5)}
+
+        a2c = mock.Mock()
+        a2c.audio2exp_model.test.side_effect = fake_test
+        self.models = {"device": "cpu", "audio_to_coeff": a2c}
+
+    def run_idle(self, **amp):
+        return render.idle_coeff(self.models, {"get_data": self.get_data}, self.source, "first.mat", 8.0, **amp)
+
+    def test_get_data_is_called_in_idle_mode_without_reading_audio(self):
+        self.run_idle()
+        kw = self.get_data.call_args.kwargs
+        self.assertTrue(kw["idlemode"])
+        self.assertTrue(kw["still"])
+        self.assertEqual(kw["length_of_audio"], 8.0)
+        self.assertIsNone(kw["ref_eyeblink_coeff_path"])
+
+    def test_random_blinks_are_replaced_by_fixed_ones(self):
+        self.run_idle()
+        ratio = self.seen["ratio"]
+        self.assertEqual(tuple(ratio.shape), (1, self.T, 1))
+        np.testing.assert_allclose(ratio[0, :, 0].numpy(), render.blink_ratio(self.T, [55, 135]))
+
+    def test_frame_step_moves_blink_peaks_onto_generated_frames(self):
+        render.idle_coeff(self.models, {"get_data": self.get_data}, self.source, "first.mat", 8.0, frame_step=3)
+        peaks = np.flatnonzero(self.seen["ratio"][0, :, 0].numpy() == 1.0)
+        self.assertEqual(peaks.tolist(), [57, 138])
+
+    def test_coeff_combines_expression_source_crop_and_sway(self):
+        amp = {"yaw": 0.04, "pitch": 0.02, "roll": 0.01}
+        c = self.run_idle(**amp)
+        self.assertEqual(c.shape, (self.T, 73))
+        self.assertTrue(np.all(c[:, :64] == 0.5))                                    # 표정은 audio2exp
+        np.testing.assert_allclose(c[:, 64:67], self.source.coeff[64:67] + render.idle_motion(self.T, 10, **amp),
+                                   atol=1e-6)                                         # 자세 = 소스 + 흔들림
+        np.testing.assert_array_equal(c[:, 67:], np.tile(self.source.coeff[67:], (self.T, 1)))   # 이동·crop 은 그대로
+        np.testing.assert_array_equal(c[0], c[-1])                                    # 처음 = 끝
+
+
 W, H = 64, 48          # 짝수 해상도 — 원본 사진
 RECT = (8, 8, 40, 40)  # 얼굴 조각이 붙는 자리 32x32
 

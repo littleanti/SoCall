@@ -11,7 +11,7 @@
 // - hooks/useJobRunner      POST /api/message → 단계·조각·완료 (+ 폴링 안전망), busy 판단
 // - hooks/useVoiceInput     Web Speech 반-이중 루프 (B1~B5)
 // - hooks/useWebAudio       응답 음성 재생 (AudioContext 는 제스처 안에서 동기 unlock)
-// - components/VideoStage   idle 더블 버퍼 + 응답 조각 큐 (화면 전체)
+// - components/VideoStage   idle 한 클립 loop + 응답 조각 큐 (화면 전체, LOG D31)
 // 화면(LOG D28 — 영상통화형): 영상이 화면 전체, 위에 이름·시간·상태·자막 켬/끔 → 마지막 대화 자막(CallCaptions),
 // 아래에 글자 모드에서만 입력창 → 버튼 줄(CallControls). 지난 대화는 "대화 기록" 시트(HistorySheet)에서만.
 // 자막을 위에 두는 이유: 세로 사진을 화면 높이에 맞추면 입이 화면 60~70% 높이에 와서, 아래 자막은 입을 가린다(FaceTime도 위).

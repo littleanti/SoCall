@@ -35,6 +35,10 @@ SEMANTIC_RADIUS = 13     # 프레임마다 앞뒤 13프레임 계수를 함께 �
 FACE_SIZE = 256
 FEATHER_RATIO = 0.10     # 붙여 넣는 조각 가장자리를 이 비율만큼 원본과 섞는다
 DELTA_DOWNSCALE = 16     # 색 보정값은 조각을 이만큼 줄였다 늘린 저주파 성분
+# idle 루프 (LOG D31)
+IDLE_HOLD_FRAMES = 10                    # 처음·끝 이만큼은 소스 자세로 쉰다 — 브라우저가 되감는 순간이 정지 구간에 든다
+IDLE_BLINK = (0.5, 0.9, 1.0, 0.9, 0.5)   # 눈 깜빡임 한 번(SadTalker ratio_gt 모양)
+IDLE_BLINK_AT = (0.275, 0.675)           # 깜빡임 시작 위치(루프 길이 비율) — 8초(200프레임)·step 1 이면 55, 135프레임
 
 
 class RenderError(Exception):
@@ -160,6 +164,69 @@ def audio_to_coeff(models: dict, st: dict, source: RenderSource, first_coeff_pat
         exp = models["audio_to_coeff"].audio2exp_model.test(batch)["exp_coeff_pred"][0]   # (T, 64)
     coeff = np.repeat(source.coeff[None, :], exp.shape[0], axis=0)
     coeff[:, :64] = exp.float().cpu().numpy()
+    return coeff
+
+
+def idle_motion(total: int, hold: int, yaw: float, pitch: float, roll: float) -> np.ndarray:
+    """idle 루프의 머리 흔들림 (total, 3) — 소스 자세에 더할 값, 3DMM 각도 순서(pitch, yaw, roll) (LOG D31).
+
+    처음·끝 hold 프레임은 정확히 0(쉬는 자세)이고, 사이는 sin² 창을 씌운 사인이라 쉬는 자세에서 부드럽게 나갔다 돌아온다.
+    """
+    if total - 2 * hold <= 0:
+        return np.zeros((total, 3), np.float32)
+    s = np.clip((np.arange(total) - hold) / float(total - 2 * hold), 0.0, 1.0)
+    w = np.where((s > 0.0) & (s < 1.0), np.sin(np.pi * s) ** 2, 0.0)   # 끝(s=1)의 sin²(π) 잔여값도 0 으로
+    return np.stack([pitch * w * np.sin(4 * np.pi * s),
+                     yaw * w * np.sin(2 * np.pi * s),
+                     roll * w * np.sin(2 * np.pi * s + 1.0)], axis=1).astype(np.float32)
+
+
+def blink_ratio(total: int, starts) -> np.ndarray:
+    """눈 깜빡임 세기 (total,) — starts 프레임마다 IDLE_BLINK 한 번. 루프 안에 다 들어가지 않는 깜빡임은 넣지 않는다."""
+    ratio = np.zeros(total, np.float32)
+    for b in starts:
+        if 0 <= b and b + len(IDLE_BLINK) <= total:
+            ratio[b:b + len(IDLE_BLINK)] = IDLE_BLINK
+    return ratio
+
+
+def blink_starts(total: int, step: int = 1, hold: int = IDLE_HOLD_FRAMES) -> list[int]:
+    """idle 루프 깜빡임 시작 프레임 — 최고점(가운데)이 실제로 생성하는 프레임(step 의 배수)에 오게 맞춘다.
+
+    render_video 는 step 프레임마다 하나만 만들고 사이는 섞어 채운다 — 최고점이 사이 프레임에 오면 깜빡임이 얕아지거나
+    사라진다. step 1 이면 예전 자리(루프 길이 × IDLE_BLINK_AT) 그대로. 처음·끝 쉬는 구간에 걸리는 깜빡임은 넣지 않는다
+    (끝 프레임이 쉬는 표정이어야 반복 재생이 이어진다).
+    """
+    step, mid = max(1, int(step)), len(IDLE_BLINK) // 2
+    starts = []
+    for f in IDLE_BLINK_AT:
+        b = int(round((f * total + mid) / step)) * step - mid
+        if hold <= b and b + len(IDLE_BLINK) <= total - hold:
+            starts.append(b)
+    return starts
+
+
+def idle_coeff(models: dict, st: dict, source: RenderSource, first_coeff_path: str, seconds: float,
+               yaw: float = 0.0, pitch: float = 0.0, roll: float = 0.0, hold: int = IDLE_HOLD_FRAMES,
+               frame_step: int = 1) -> np.ndarray:
+    """음성 없이 idle 루프 계수 (T, C) — 표정은 SadTalker idle 모드(무음 mel) + 정해 둔 깜빡임, 머리는 idle_motion.
+
+    무음 입력이라 깜빡임 밖 프레임의 표정은 서로 같다 — 처음과 끝 프레임 계수가 같아 반복 재생이 이어진다.
+    frame_step 은 이 계수를 그릴 render_video 의 값 — 깜빡임 최고점을 생성 프레임에 맞춘다.
+    """
+    import torch
+
+    # idle 모드는 음성 파일을 읽지 않고 length_of_audio 초 분량의 무음 mel 을 만든다
+    batch = st["get_data"](first_coeff_path, "idle.wav", models["device"], ref_eyeblink_coeff_path=None,
+                           still=True, idlemode=True, length_of_audio=seconds)
+    total = int(batch["num_frames"])
+    ratio = blink_ratio(total, blink_starts(total, frame_step, hold))   # 무작위 깜빡임 대신 정해 둔 자리
+    batch["ratio_gt"] = torch.from_numpy(ratio).view(1, total, 1).to(batch["ratio_gt"].device)
+    with torch.inference_mode():
+        exp = models["audio_to_coeff"].audio2exp_model.test(batch)["exp_coeff_pred"][0]   # (T, 64)
+    coeff = np.repeat(source.coeff[None, :], total, axis=0)
+    coeff[:, :64] = exp.float().cpu().numpy()
+    coeff[:, 64:67] += idle_motion(total, hold, yaw, pitch, roll)
     return coeff
 
 

@@ -130,5 +130,152 @@ class AnimateAvatarFallbackTests(unittest.TestCase):
         self.animate_from_coeff.generate.assert_called_once()
 
 
+class FastRenderUnavailableTests(unittest.TestCase):
+    def test_reports_only_what_is_already_known_without_importing(self):
+        with mock.patch.object(avatar, "_import_sadtalker", side_effect=AssertionError("import 하면 안 된다")):
+            for st, expected in ((None, False), (False, True), ({"keypoint_transformation": None}, True),
+                                 ({"keypoint_transformation": object()}, False)):
+                with self.subTest(st=st), mock.patch.object(avatar, "_st", st):
+                    self.assertIs(avatar.fast_render_unavailable(), expected)
+
+
+class GenerateIdleVideosTests(unittest.TestCase):
+    """generate_idle_videos — 새 방식(한 개짜리 주기 루프) ↔ 예전 방식(잡음 + 팰린드롬) 폴백. 모델은 가짜 (LOG D31)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="socall_idle_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pic = os.path.join(self.tmp, "source.jpg")
+        self.out = os.path.join(self.tmp, "contact")
+        self.results = os.path.join(self.tmp, "results")
+        os.makedirs(self.out)
+        coeff, crop = os.path.join(self.tmp, "first.mat"), os.path.join(self.tmp, "crop.png")
+        for name in (self.pic, coeff, crop):
+            with open(name, "wb") as f:
+                f.write(b"x")
+        self.preprocess = mock.MagicMock()
+        self.preprocess.generate.return_value = (coeff, crop, "crop_info")
+        self.models = {"preprocess": self.preprocess, "audio_to_coeff": mock.MagicMock(),
+                       "animate_from_coeff": mock.MagicMock(), "device": "cpu"}
+        self.st = {"get_data": mock.MagicMock(), "keypoint_transformation": mock.MagicMock()}
+
+        def write(path, data=b"x"):
+            with open(path, "wb") as f:
+                f.write(data)
+
+        def fake_render(models, st, source, coeff, audio_path, out_path, frame_step=1):
+            write(out_path, b"loop")
+            return 200
+
+        def fake_animate(source_image, wav, output_path=None):   # 예전 방식 정방향 영상
+            write(output_path, b"fwd")
+            return output_path
+
+        def fake_palindrome(src, dst):
+            write(dst, b"palindrome")
+            return True
+
+        self.patches = {
+            "modules": mock.patch.object(avatar, "_sadtalker_modules", return_value=self.st),
+            "models": mock.patch.object(avatar, "get_sadtalker_models", return_value=self.models),
+            "fast": mock.patch.object(avatar, "FAST_RENDER", True),
+            "results": mock.patch.object(avatar, "SADTALKER_RESULT_DIR", self.results),
+            "source": mock.patch.object(avatar, "_render_source", return_value="SRC"),
+            "coeff": mock.patch.object(avatar.render, "idle_coeff", return_value="COEFF"),
+            "video": mock.patch.object(avatar.render, "render_video", side_effect=fake_render),
+            "animate": mock.patch.object(avatar, "animate_avatar", side_effect=fake_animate),
+            "palindrome": mock.patch.object(avatar, "make_palindrome_loop", side_effect=fake_palindrome),
+        }
+        self.m = {k: p.start() for k, p in self.patches.items()}
+        for p in self.patches.values():
+            self.addCleanup(p.stop)
+        with avatar._source_lock:
+            avatar._source_cache.clear()
+        self.addCleanup(avatar._source_cache.clear)
+        self.idle0 = os.path.join(self.out, "idle_0.mp4")
+
+    def read(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def test_new_method_makes_one_silent_loop_with_the_fast_path(self):
+        done = []
+        result = avatar.generate_idle_videos(self.pic, self.out, count=1, on_video=done.append)
+        self.assertEqual(result, [self.idle0])
+        self.assertEqual(self.read(self.idle0), b"loop")
+        self.assertEqual(done, [1])
+        args, kw = self.m["coeff"].call_args
+        self.assertEqual(args[4], avatar.IDLE_DURATION_SEC)
+        self.assertEqual((kw["yaw"], kw["pitch"], kw["roll"]),
+                         (avatar.IDLE_SWAY_YAW, avatar.IDLE_SWAY_PITCH, avatar.IDLE_SWAY_ROLL))
+        self.assertEqual(kw["frame_step"], avatar.RENDER_FRAME_STEP)   # 깜빡임을 생성 프레임에 맞추려고
+        args, kw = self.m["video"].call_args
+        self.assertIsNone(args[4])                                 # 음성 없음
+        self.assertEqual(args[5], self.idle0)
+        self.assertEqual(kw["frame_step"], avatar.RENDER_FRAME_STEP)
+        self.m["animate"].assert_not_called()
+        self.assertEqual(os.listdir(self.out), ["idle_0.mp4"])   # 잡음 wav·정방향 영상 없음
+        self.assertEqual(os.listdir(self.results) if os.path.isdir(self.results) else [], [])   # 작업 폴더 정리
+
+    def test_default_count_is_one(self):
+        self.assertEqual(avatar.generate_idle_videos(self.pic, self.out), [self.idle0])
+
+    def test_new_method_failure_falls_back_to_noise_palindrome_for_that_clip(self):
+        for stage, exc in (("video", avatar.render.RenderError("ffmpeg 실패")), ("coeff", RuntimeError("cuda oom"))):
+            with self.subTest(stage=stage):
+                self.m["animate"].reset_mock()
+                self.m[stage].side_effect = exc
+                with self.assertLogs("avatar", "ERROR"):
+                    result = avatar.generate_idle_videos(self.pic, self.out, count=1)
+                self.m[stage].side_effect = None
+                self.assertEqual(result, [self.idle0])
+                self.assertEqual(self.read(self.idle0), b"palindrome")
+                wav, fwd = self.m["animate"].call_args.args[1], self.m["animate"].call_args.kwargs["output_path"]
+                self.assertEqual(os.path.basename(wav), "idle_0.wav")
+                self.assertEqual(os.path.basename(fwd), "idle_0_fwd.mp4")
+                self.assertFalse(os.path.exists(fwd))
+                self.assertAlmostEqual(avatar.sf.info(wav).duration, avatar.LEGACY_IDLE_SEC, places=3)
+
+    def test_no_fast_path_goes_straight_to_the_old_method_without_error_logs(self):
+        for case in ("disabled", "no_keypoint_transformation"):
+            with self.subTest(case=case):
+                self.m["animate"].reset_mock()
+                with mock.patch.object(avatar, "FAST_RENDER", case != "disabled"), \
+                        mock.patch.dict(self.st, {"keypoint_transformation": None if case != "disabled" else 1}), \
+                        self.assertNoLogs("avatar", level="ERROR"):
+                    result = avatar.generate_idle_videos(self.pic, self.out, count=1)
+                self.assertEqual(result, [self.idle0])
+                self.m["animate"].assert_called_once()
+                self.m["coeff"].assert_not_called()
+
+    def test_legacy_paths_reports_clips_made_by_the_old_method_only(self):
+        made = []
+        avatar.generate_idle_videos(self.pic, self.out, count=1, legacy_paths=made)
+        self.assertEqual(made, [])                                   # 새 방식 성공
+        self.m["video"].side_effect = avatar.render.RenderError("ffmpeg 실패")
+        with self.assertLogs("avatar", "ERROR"):
+            avatar.generate_idle_videos(self.pic, self.out, count=1, legacy_paths=made)
+        self.assertEqual(made, [self.idle0])                         # 새 방식 실패 → 폴백
+        self.m["video"].side_effect = None
+        with mock.patch.object(avatar, "FAST_RENDER", False):
+            avatar.generate_idle_videos(self.pic, self.out, count=1, legacy_paths=made)
+        self.assertEqual(made, [self.idle0, self.idle0])             # 고속 경로 꺼짐 → 예전 방식
+
+    def test_fallback_false_raises_instead_of_using_the_old_method(self):
+        self.m["video"].side_effect = avatar.render.RenderError("ffmpeg 실패")
+        with self.assertRaises(avatar.render.RenderError):
+            avatar.generate_idle_videos(self.pic, self.out, count=1, fallback=False)
+        self.m["video"].side_effect = None
+        with mock.patch.object(avatar, "FAST_RENDER", False), self.assertRaises(avatar.AvatarError):
+            avatar.generate_idle_videos(self.pic, self.out, count=1, fallback=False)
+        self.m["animate"].assert_not_called()
+
+    def test_face_not_found_is_raised_without_trying_the_old_method(self):
+        self.preprocess.generate.return_value = (None, None, None)
+        with self.assertRaises(avatar.FaceNotFoundError):
+            avatar.generate_idle_videos(self.pic, self.out, count=1)
+        self.m["animate"].assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

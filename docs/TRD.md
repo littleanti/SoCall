@@ -81,7 +81,10 @@
 | `SEGMENT_AUDIO_S` / `SEGMENT_READY_RATIO` / `SEGMENT_FIRST_READY_RATIO` | `(1.0, 0.125)` / `1.22` / `1.28` | 분할 시간 모델(실제 `run_turn` 실측): 조각 음성 ≈ 1.0 + 0.125×글자수 초, 조각은 앞 조각 준비 뒤 음성 × 1.22에 준비(첫 조각은 LLM 답 뒤 × 1.28) (D30) |
 | `SEGMENT_FREE_GAP_S` / `SEGMENT_GAP_WEIGHT` / `SEGMENT_CUT_PENALTY` | `1.0` / `2.0` / `{sentence: 0, comma: 0.3, space: 0.6}` | 분할 비용: 1초 넘는 틈의 초² × 2, 끊는 자리 벌점(초) — 문장 중간은 피하는 틈이 약 2초 이상일 때만 끊긴다 (D30) |
 | `TTS_AHEAD` | `2` | 영상보다 앞서 만들어 둘 음성 조각 수(`tts-ahead` 큐) (D30) |
-| `IDLE_VIDEO_COUNT` / `IDLE_DURATION_SEC` / `NOISE_AMPLITUDE` | `2` / `3.0` / `0.002` | idle 1개 = 3초 정방향 + 역방향 ≈ 5.9초 (D25, 예전 3개) |
+| `IDLE_VIDEO_COUNT` / `IDLE_DURATION_SEC` | `1` / `8.0` | idle은 8초(200프레임) 주기 루프 한 개, 프론트가 `<video loop>`로 재생 (D31 — 예전 2개 · 3초 정방향 + 역방향 ≈ 5.9초, D25) |
+| `IDLE_SWAY_YAW` / `IDLE_SWAY_PITCH` / `IDLE_SWAY_ROLL` | `0.04` / `0.02` / `0.01` (rad, env) | idle 머리 흔들림 진폭 — 소스 자세에 더함 (D31) |
+| `IDLE_VERSION` | `2` | idle 만드는 방식의 판. 연락처 `idle_version`이 낮으면 다음 통화 때 다시 만든다 (D31 — 예전 방식 = 1) |
+| `NOISE_AMPLITUDE` | `0.002` | 예전 방식 idle(잡음 wav + 팰린드롬) — 고속 경로를 못 쓰거나 새 방식이 실패할 때의 폴백 전용 |
 | `MAX_SOURCE_SIDE` | `1024` | 저장 사진 긴 변·짝수 해상도 (D25) |
 | `REF_AUDIO_SR` / `REF_AUDIO_MAX_S` / `REF_AUDIO_MIN_VOICED_S` / `REF_AUDIO_TOP_DB` | `22050` / `30` / `3` / `35` | 참조 음성 정규화 (D25) |
 | `SESSION_TTL_S` / `SESSION_CLEANUP_INTERVAL_S` | `3600` / `600` | 마지막 활동 기준 만료 / 검사 주기 (D23) |
@@ -94,7 +97,7 @@
 
 ### 3.2 백엔드 모듈 (`pipeline.py` + 단계 모듈, LOG D23 분리)
 > LOG D30(응답 속도): ① `render.py` — SadTalker facerender 고속 경로. `avatar.animate_avatar`가 먼저 쓰고, 어떤 예외든 SadTalker 원래 경로로 폴백(`SOCALL_FAST_RENDER=0`이면 항상 원래 경로). ② `pipeline.run_turn`이 응답을 조각(`split_segments` — 실측 시간 모델 비용 최소화)으로 나눠 조각마다 음성 → 영상을 만들고 `on_segment(Segment)`로 먼저 내보낸다(다음 조각 음성은 `tts-ahead` 스레드가 선행). 통화 끊기(`POST /api/session/{sid}/end` → `Job.cancelled`)·세션 삭제면 남은 조각을 만들지 않는다. ③ `Job.segments` + WS `job_segment` + `/api/status`의 `segments`, 미디어 이름 `response_<job>_<nn>.(mp4|wav)`(§3.3·§3.4). LLM 스트리밍(`streamGenerateContent`)은 실측 이득 0.2~0.3s(< 1s 기준)라 **채택하지 않았다** — `llm.py`는 그대로다.
-> (진행중 — LOG D31) 변경 방침: `generate_idle_videos`가 음성 없이 계수를 직접 만들어(무음 mel 표정 + 정해 둔 깜빡임 + 주기 머리 움직임, 경계 정지) 한 개짜리 루프를 `render.py`로 그린다. `IDLE_VIDEO_COUNT` 1, 연락처 `idle_version`으로 예전 idle을 다음 통화 때 다시 만든다. 프론트 idle은 `<video loop>` 하나.
+> (D31) idle은 `generate_idle_videos`가 음성 없이 계수를 직접 만들어(`render.idle_coeff` — 무음 idle 표정 + 깜빡임 2번 + 주기 머리 흔들림, 처음·끝 정지) 고속 경로로 그린 8초 루프 한 개다. 연락처 `idle_version`이 낮으면 다음 통화 때 다시 만들고(§3.3), 프론트 idle은 `<video loop>` 하나다(§5.4).
 | 모듈 | 책임 | torch import |
 |---|---|---|
 | `pipeline.py` | 한 턴 오케스트레이터 | 없음 |
@@ -154,8 +157,15 @@ animate_avatar(source_image, driven_audio, output_path=None, frame_step=RENDER_F
     # 원래(폴백) 경로: get_data → audio_to_coeff.generate(.mat) → AnimateFromCoeff.generate(still, pose_style 0,
     #   batch SADTALKER_BATCH_SIZE, enhancer SADTALKER_ENHANCER, full 붙여넣기 = 프레임마다 CPU cv2.seamlessClone)
     #   → media.transcode_to_h264(짝수 scale·libx264 crf 20·yuv420p·+faststart), 실패 시 원본 이동
-generate_idle_videos(source_image, out_dir, count, on_video=None) -> list[str]   # 노이즈 wav(seed=i*42) → animate_avatar(D30부터 고속 경로) → idle_i_fwd.mp4
-    # → media.make_palindrome_loop → idle_i.mp4 (실패 시 정방향만)
+fast_render_unavailable() -> bool   # (D31) FAST_RENDER=0 이거나 이미 불러 본 SadTalker 에 keypoint_transformation 이 없음 — 새로 import 하지 않음
+generate_idle_videos(source_image, out_dir, count, on_video=None, fallback=True, legacy_paths=None) -> list[str]   # (D31)
+    # 새 방식: render.idle_coeff → render.render_video(소리 없음) → idle_i.mp4 — 8초(IDLE_DURATION_SEC) 주기 루프, count 기본 1
+    #   idle_coeff = SadTalker 무음 idle 표정 + blink_ratio(blink_starts) + 소스 자세 + idle_motion
+    #   idle_motion: 처음·끝 IDLE_HOLD_FRAMES(10)는 0, 사이는 sin² 창 × 사인(yaw·roll 1주기, pitch 2주기) → 끝 = 처음
+    #   blink_starts: IDLE_BLINK(0.5·0.9·1.0·0.9·0.5)를 루프 길이의 IDLE_BLINK_AT(0.275·0.675)에, 최고점이 실제 생성
+    #     프레임(frame_step 배수)에 오게 맞춤 — 200프레임·step 1 → 55·135, step 3 → 55·136
+    # 폴백(고속 경로를 못 쓰거나 새 방식 실패, fallback=True): 그 한 개를 예전 방식 — 노이즈 wav(seed=i*42) → animate_avatar
+    #   → media.make_palindrome_loop(3초 → 5.92초), legacy_paths 에 경로를 넣음. FaceNotFoundError 는 폴백 없이 그대로
 # media.py (LOG D25)
 prepare_source_image(data, dst) -> (w, h)        # EXIF transpose·RGB(투명 → 흰 배경)·긴 변 ≤1024·짝수, JPEG 95
 prepare_reference_audio(data, dst) -> seconds    # 세션 폴더 임시 파일(색인이 끝인 m4a 대비) → ffmpeg 앞 300s 디코드(mono 22050,
@@ -200,7 +210,9 @@ class RenderError(Exception)                   # avatar 가 잡아 폴백
 | fp16 대 fp32 (`frame_step` 1, 같은 계수) | — | 얼굴 영역 43.7dB(최악 프레임 42.6dB), 전체 45.3dB, NaN·빈 프레임 없음 · 시간 24.85s → 15.95s · 최대 메모리 7.1 → 6.4GB |
 | GPU 최대 메모리 | — (미기록) | 영상만 4.8GB · 실제 `run_turn`(TTS + 영상) allocated 6.5GB / reserved 9.3GB (카드 11.26GB, OOM 없음) |
 | TTS | 6.26s, RTF 0.66 | 변경 없음 |
-| 연락처 준비(idle 2개 포함) | 25.7s | 4.5~5.6s (`frame_step` 3 · live 4·5·6차) / 6.3~7.1s (`frame_step` 2) |
+| 연락처 준비(idle 포함) | 25.7s (idle 2개) | 6.1s (D31 — idle 루프 1개) · 예전 연락처 이행 첫 통화 6.2s → 다음 0.0s / D30 때 idle 2개 4.5~5.6s (`frame_step` 3 · live 4·5·6차) · 6.3~7.1s (`frame_step` 2) |
+| idle 파일 (D31) | 3초 잡음 클립 × 2, 팰린드롬 5.92s, 처음↔끝 50.8dB, 프레임 간 평균차 0.065~0.068, 떨림 0.070~0.075 | 8.00s 200프레임 36~37KB, 처음↔끝 48.7dB, 평균차 0.053(최대 0.315 — 깜빡임), 떨림 0.068, 앞 46·뒤 52프레임 정지 |
+| 브라우저 idle 재생 (D31, Chrome) | 5.93초마다 5.92s → 0 하드컷 | 8.00초마다 되감기 · 멈춤 0ms · 빠진 프레임 0 · 되감기 프레임 간격 최대 54.5ms(평소 중앙값 42.3) · 이음매 평균차 0.41/255 |
 | live 메시지 전송 → 첫 조각 (WS 도착, live 5차 4턴 · 6차 2턴) | — (첫 소리는 턴 완료 뒤, D25 한 턴 43.9s) | 9.90 / 4.04 / 5.26 / 5.13s · 6.21 / 6.86s (9.90s 턴은 LLM만 5.15s — LLM 뒤 4.75s) |
 | live 메시지 전송 → 완료 (같은 6턴) | 43.9s (D25) | 18.02 / 12.33 / 13.76 / 16.08s · 15.23 / 16.49s |
 | 브라우저 첫 응답 영상 재생 시작 (Chrome, 3턴) | — | 7.75 / 6.43 / 6.31s (1차 `frame_step` 2 · 60자 묶기 8.37 / 7.78 / 9.60s) |
@@ -244,6 +256,7 @@ SessionManager.set_job_listener(fn(sid, job, segment))   # 단계 진입·완료
 SessionManager.set_session_listener(fn(sid, session)) # 분석 완료·idle k/N·ready·error — 워커 스레드에서 호출
 SessionManager.cleanup_expired(ttl=SESSION_TTL_S)   # now - last_active > ttl, 준비 중·활성 작업 세션은 건너뜀
 ```
+- idle 준비·이행(D31): `_prepare_idle`(새 연락처·실패 연락처)은 `generate_idle_videos(..., legacy_paths=[])`로 만들고, 예전 방식(폴백)으로 만들어졌으면 `idle_version` 1로 기록해 다음 통화 때 다시 시도한다(아니면 `IDLE_VERSION` 2). 기존 연락처 이행: `start_call`이 `_lock` 안에서 "ready이고 `idle_version` < `IDLE_VERSION`이고 `idle_migrate_failures` < 2이고 `not fast_render_unavailable()`"이면 연락처를 `preparing`으로 바꾸고 GPU 큐에 `_migrate_idle`을 넣는다(판단과 전환이 같은 잠금 안 — 이미 연결된 세션은 영향 없음, 연달아 건 두 통화는 같은 작업 하나를 기다림). `_migrate_idle`은 `<contact>/.idle_new/`에 `fallback=False`로 새로 만들고, 성공했을 때만 `os.replace`로 `idle_0.mp4`를 바꾼 뒤 `idle_1.mp4`·잡음 wav 삭제 + `idle_version` 2·실패 횟수 0 저장. 생성·교체가 실패하면(Windows에서 전송 중인 파일의 `PermissionError` 포함) 예전 idle 유지·버전 그대로·`idle_migrate_failures` +1, `.idle_new` 정리, 연락처는 다시 ready — 통화는 예전 idle로 진행된다. 2번 실패하면 더 시도하지 않는다(경고 1회). 고속 경로를 쓸 수 없으면(`FAST_RENDER=0` 또는 SadTalker 함수 import 실패) 시도하지 않고 횟수도 세지 않는다. 이행은 예전 방식으로 폴백하지 않는다. 생성과 교체 사이에 프로세스가 죽어도 예전 idle은 그대로 쓸 수 있다. 실패 횟수는 버전과 묶여 있지 않다(성공·재준비·`contact.json` 수정으로만 초기화).
 - 상태 전이(LOG D24 → D26 연락처로 이동): 연락처가 `persona_done` 이고 idle 파일이 다 있고 `idle_done >= idle_total`이면 `ready`. idle 생성 실패(`AvatarError` — 얼굴 미검출·SadTalker 불가)는 그 문구로, 그 밖의 예외는 고정 문구 + `logger.exception`으로 `error`. 준비 중 연락처에 건 세션은 연락처 진행을 그대로 비춘다(`_mirror_locked`). 실패 세션은 만료 정리 때 지우고, 실패 연락처는 다시 걸면 다시 준비한다. 분석 실패는 정적 페르소나를 유지할 뿐 상태를 막지 않는다(FR-35).
 - 응답 텍스트(전문)는 `on_stage("tts")` 시점에 history에 넣는다. 작업이 실패하면 그 작업이 넣은 dict(`job.history_refs`)만 **identity로** 지운다 — 큐에 줄 선 다른 턴의 메시지는 남는다(LOG D24, 예전엔 실패해도 남겨 두었다).
 - 조각(LOG D30): `_run_pipeline`이 `run_turn`에 `on_segment`·`should_stop`을 넘긴다. `on_segment`는 `job.segments`에 `{index, text, audio_filename, video_filename}`을 붙이고 `last_active`를 갱신한 뒤 리스너를 부른다(→ WS `job_segment`). `should_stop`은 (락 안에서) **`job.cancelled`(통화 끊기 `end_call`)이거나 세션이 더는 `_sessions`에 등록된 그 객체가 아니면**(연락처·게스트 삭제 `_drop_sessions`) 참 — `run_turn`이 LLM 전·조각 음성마다·조각 영상마다 본다. 큐에서 기다리다 끊긴 턴은 LLM을 부르지 않고 조각 0개 → error + 롤백, 첫 조각 전에 끊기면 같은 경로(일반 오류 — `logger.exception` 트레이스백이 남는다, 알려진 한계), 첫 조각 뒤에 끊기면 그때 만들던 조각까지 done. 결과 조각이 0개면 `RuntimeError` → 고정 문구 `error` + 롤백. 첫 조각 뒤 실패는 실패가 아니라 부분 완료 — `run_turn`이 돌려준 내보낸 말로 history의 같은 assistant dict 내용을 바꾸고(identity 유지) `done`.
@@ -336,7 +349,7 @@ frontend/src/
 | 조각 | 책임 |
 |---|---|
 | `hooks/useSessionSocket` | 세션 WS 1개 소유 — 메시지를 prep·jobs의 `handleMessage`로 분배 |
-| `components/VideoStage` (forwardRef) | 비디오 4개(idle-a/idle-b/resp-a/resp-b), idle blob objectURL 무작위 순환(응답 영상이 화면에 없을 때만 `ended` 스왑), idle ↔ 응답 opacity 300ms 크로스페이드. 핸들 `loadIdle(urls, signal)`(기존 blob 먼저 해제) · `enqueueResponse(url, onStart, gate)` · `sealResponse()` · `endResponse()`. **응답 조각 큐(D30)**: 조각 하나가 재생되는 동안 다음 조각을 마지막에 뜬 resp 버퍼의 반대쪽에 `preload="auto"`로 미리 로드하고, 앞 조각 `ended` 뒤 다음 조각이 `canplay`(readyState ≥ 3) + gate(음성 디코드)를 마치면 `play()` → `playing`에서 크로스페이드 없이 즉시 교체(`transition: none` — 같은 얼굴·자세라 이중 노출 방지) + `onStart`(소리 시작). 다음 조각이 아직이면(큐가 비었으면 바로, 큐에 있지만 재생 준비가 덜 됐으면 `IDLE_FALLBACK_MS` 250ms 뒤 — 끝난 조각의 마지막 프레임에 멈춰 있지 않게, 그 사이 `playing`이 오면 취소) idle로 돌아가 기다리고, 오면 idle에서 크로스페이드로 이어 간다. 재생이 기다리는 큐 머리 조각이 `HEAD_WATCHDOG_MS` 20초 안에 시작하지 못하면(`canplay`·`error`가 끝내 안 옴) 버리고 다음으로(`dropHead` — 영상을 멈추고 `src`를 비워 숨은 채 재생되지 않게, 소리는 `playing`에 묶여 있어 나지 않음, 리뷰 HIGH). 20초는 음성 로드 제한(`useWebAudio` 15초)보다 길어야 해서다 — 짧으면 음성만 늦은 조각을 통째로 버린다(재리뷰 LOW, 처음 12초). 버린 조각의 글은 자막(응답 전문)에 그대로 남는다. 재생 불가 조각(`error`·`play()` 거부)도 `dropHead`로 건너뛰고, 봉한 뒤 큐가 비면 한 조각이라도 틀었으면 `onResponseEnded`, 하나도 못 틀었으면 `onResponseError`(턴마다 한 번). 턴 토큰으로 늦은 gate·`play()` 콜백을 무시 |
+| `components/VideoStage` (forwardRef) | 비디오 3개(idle/resp-a/resp-b, D31 — 예전 4개). **idle(D31)**: `<video loop muted playsInline preload="auto">` 하나(autoPlay 없음)가 맨 아래에서 늘 opacity 1로 계속 돈다 — 교체·무작위·더블 버퍼 없음. `loadIdle`은 목록의 첫 URL만 blob으로 받아(되감기가 로컬이라 이음매가 짧음, 여러 개면 이행 못 한 옛 연락처 — 첫 클립만) `src`로 두고 `play()`(거부돼도 다음 `resumeIdle`에서 다시), 새 src로 바꾼 뒤 옛 blob 해제. `resumeIdle` — 브라우저가 idle을 멈췄으면 이어서 재생: 화면이 다시 보일 때(`visibilitychange`), 조각 사이 idle로 돌아갈 때, 턴이 끝날 때. idle 오류·멈춤이어도 화면을 비우지 않는다. idle ↔ 응답 전환은 **응답 영상만** opacity 300ms로 나타났다 사라진다(idle은 아래에서 계속 움직임 — 예전엔 둘 다 반투명한 순간이 있었다). 무대는 검은 배경이고 poster가 없어 첫 화면은 idle 첫 프레임까지 약 0.1초 검다(76~102ms, 예전과 같음). 핸들 `loadIdle(urls, signal)` · `enqueueResponse(url, onStart, gate)` · `sealResponse()` · `endResponse()`. **응답 조각 큐(D30)**: 조각 하나가 재생되는 동안 다음 조각을 마지막에 뜬 resp 버퍼의 반대쪽에 `preload="auto"`로 미리 로드하고, 앞 조각 `ended` 뒤 다음 조각이 `canplay`(readyState ≥ 3) + gate(음성 디코드)를 마치면 `play()` → `playing`에서 크로스페이드 없이 즉시 교체(`transition: none` — 같은 얼굴·자세라 이중 노출 방지) + `onStart`(소리 시작). 다음 조각이 아직이면(큐가 비었으면 바로, 큐에 있지만 재생 준비가 덜 됐으면 `IDLE_FALLBACK_MS` 250ms 뒤 — 끝난 조각의 마지막 프레임에 멈춰 있지 않게, 그 사이 `playing`이 오면 취소) idle로 돌아가 기다리고, 오면 idle에서 크로스페이드로 이어 간다. 재생이 기다리는 큐 머리 조각이 `HEAD_WATCHDOG_MS` 20초 안에 시작하지 못하면(`canplay`·`error`가 끝내 안 옴) 버리고 다음으로(`dropHead` — 영상을 멈추고 `src`를 비워 숨은 채 재생되지 않게, 소리는 `playing`에 묶여 있어 나지 않음, 리뷰 HIGH). 20초는 음성 로드 제한(`useWebAudio` 15초)보다 길어야 해서다 — 짧으면 음성만 늦은 조각을 통째로 버린다(재리뷰 LOW, 처음 12초). 버린 조각의 글은 자막(응답 전문)에 그대로 남는다. 재생 불가 조각(`error`·`play()` 거부)도 `dropHead`로 건너뛰고, 봉한 뒤 큐가 비면 한 조각이라도 틀었으면 `onResponseEnded`, 하나도 못 틀었으면 `onResponseError`(턴마다 한 번). 턴 토큰으로 늦은 gate·`play()` 콜백을 무시 |
 | `hooks/useWebAudio` | 응답 음성 `decodeAudioData` 재생, AudioContext는 제스처 안 동기 unlock. `loadAudio`는 지금 나는 소리를 멈추지 않고(앞 조각이 말하는 동안 다음 조각 선디코드), `playBuffer`는 이전 소리만 멈추고, 진행 중 디코드 무효화는 `stopAudio()`(턴 끝·통화 종료)만 한다(D30) |
 | `hooks/useJobRunner` | `submit`→`POST /api/message`→WS `job_stage`(중복 단계 무시, 첫 조각 뒤 무시)·`job_segment`·`job_complete`. `busy`는 전송부터 재생 종료 `finish()`까지(job_id 받기 전 구간 포함 — 이중 전송 창 제거). WS 미연결 1.5s 폴링, 연결 중에도 5s 안전 폴링(재연결 사이 유실 대비). **조각(D30)**: WS·폴링 `segments`·완료 `segments` 어디서 오든 index 순서대로 한 번씩 `onSegment` — WS `job_segment`는 바로 다음 차례만 받고, 그보다 큰 index가 오면(소켓이 끊겼다 붙어 중간 조각을 잃음) 건너뛰지 않고 즉시 `/api/status`를 한 번 조회해 순서대로 채운다(공백마다 한 번 — `gapCheckedRef`, 주기 폴링은 그대로, 실패하면 다음 주기·완료 목록이 채움, D30 리뷰), `onDone({responseText})`은 "더 올 조각 없음"(그 전에 못 넘긴 조각부터). 조각 없는 done은 실패("응답을 만들지 못했어요…"), 조각을 넘긴 뒤 온 error는 전달된 것까지로 끝. job_id보다 먼저 온 조각·완료 메시지는 job별 목록으로 보관 후 순서대로 처리(즉시 실패 경합) |
 | `hooks/useVoiceInput` | §11 반-이중 루프·B1~B5, `resume()`은 응답 종료·작업 오류 뒤 음성 모드면(음소거가 아니면) 다시 청취, `mute()`·`unmute()`(D29) |
@@ -372,7 +385,7 @@ python backend/server.py                        # repo 루트에서, :8000
 - 남용: 게스트 생성은 누구나 가능 → 연락처 20명·업로드 상한·30일 만료로 디스크 사용을 묶는다. 공개 배포 시 생성 속도 제한 필요(PRD R11).
 
 ## 10. 테스트 전략
-- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_media.py`(사진 정규화·무음 검출·참조 음성·m4a(색인 끝 포함)·겹침 병합·팰린드롬 16), `test_tts.py`(텍스트 정규화·후처리 4), `test_guest_store.py`(저장 왕복·ID 형식·디스크에 프롬프트/대화 없음·이름만 프롬프트·재시작 정규화·한도/정렬·남의 게스트 차단·삭제 후 늦은 저장 차단·지워진 게스트에 연락처 거부·rmtree 락 밖·고아 정리·만료 11), `test_server.py`(미디어 화이트리스트·게스트 API/쿠키·업로드 제한(청크 포함)·WS 4404(남의 세션 포함)·연락처 → 첫 통화 비춤 → 다시 걸기 즉시 ready(idle 1회)·대화 없는 연락처·한도/입력 오류·남의 게스트 404·실패 연락처 재준비·삭제 시 세션 정리·메시지 검증·`job_stage` 순서·실패 롤백·만료(소유·게스트 만료)·교차 사이트 쓰기 403·빈 owner·삭제 경합(걸기·업로드)·SadTalker 문구 비노출·파일 없는 성공 → error · 조각 계약 — 미디어 이름 `_<nn>`·옛 이름 404, `job_stage`×3 → `job_segment`×2 → `job_complete`, 진행 중 `/api/status` 조각, 부분 결과 history 교체, 조각 0개 실패·롤백, 리스너 셋째 인자 · 통화 끊기 `EndCallTests` — 소유자만·404·두 번 200·세션 유지, 첫 영상 중 끊기 → done·조각 1개, 첫 조각 전 끊기 → error·롤백, 대기 중 턴 취소 → LLM 생략, TTS 스레드 SystemExit → error 5 — 42), `test_pipeline.py`(`split_segments` — 이으면 원문·모든 조각에 말할 글자·최소/최대 길이·문장 끝을 넘지 않음·결정적·잘게 쪼개지 않음·예측 틈 2초 미만·짧은 응답 한 조각·짧은 첫 문장·줄바꿈·쉼표 우선·꼬리 묶기·이모지/기호·닫는 따옴표/괄호 앞 문장 끝·전각 부호 25, `run_turn` — 조각 파일명·단계 순서·첫/둘째 조각 TTS·영상 실패·`should_stop`(시작 전·첫 음성 대기 중·첫 조각 뒤·다 보낸 뒤)·생산자 join·선행 상한·SystemExit 감싸기·막힌 생산자 정리 17 — 42), `test_render.py`(`feather_mask` 5 · `paste_rect` 6 · `expand_frames` 7 · `encoder_args` 2 · `render_video`를 실제 ffmpeg·가짜 생성기로 — step별 프레임 수·크기, 1프레임, 자리만 칠함, 오디오 스트림 유무, 빈 계수, 쓸 수 없는 경로·없는 인코더 → `RenderError` + 프로세스 남지 않음 8 · 인코더 프로세스 — stderr 파일·꼬리, kill 뒤 wait·모두 닫힘 2 — 30), `test_avatar.py`(고속 경로 성공·`frame_step` 전달·`RenderError`/아무 예외 폴백·`FAST_RENDER` 끔·`FaceNotFoundError` 전파·둘 다 실패 → `AvatarError`·keypoint import 실패면 고속 경로 생략 8 — `render_video`·SadTalker 는 목) — 합계 175(D30). `test_render.py`는 torch(CPU)를 import하고, 그 안의 `render_video` 테스트는 ffmpeg(`media.get_ffmpeg_exe`)이 없으면 건너뛴다. 서버 import가 torch를 끌어오지 않아 약 1초.
+- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_media.py`(사진 정규화·무음 검출·참조 음성·m4a(색인 끝 포함)·겹침 병합·팰린드롬 16), `test_tts.py`(텍스트 정규화·후처리 4), `test_guest_store.py`(저장 왕복·ID 형식·디스크에 프롬프트/대화 없음·이름만 프롬프트·재시작 정규화·한도/정렬·남의 게스트 차단·삭제 후 늦은 저장 차단·지워진 게스트에 연락처 거부·rmtree 락 밖·고아 정리·만료 11 · 예전 JSON의 `idle_version`·`idle_migrate_failures` 기본값 1(D31) — 12), `test_server.py`(미디어 화이트리스트·게스트 API/쿠키·업로드 제한(청크 포함)·WS 4404(남의 세션 포함)·연락처 → 첫 통화 비춤 → 다시 걸기 즉시 ready(idle 1회)·대화 없는 연락처·한도/입력 오류·남의 게스트 404·실패 연락처 재준비·삭제 시 세션 정리·메시지 검증·`job_stage` 순서·실패 롤백·만료(소유·게스트 만료)·교차 사이트 쓰기 403·빈 owner·삭제 경합(걸기·업로드)·SadTalker 문구 비노출·파일 없는 성공 → error · 조각 계약 — 미디어 이름 `_<nn>`·옛 이름 404, `job_stage`×3 → `job_segment`×2 → `job_complete`, 진행 중 `/api/status` 조각, 부분 결과 history 교체, 조각 0개 실패·롤백, 리스너 셋째 인자 · 통화 끊기 `EndCallTests` — 소유자만·404·두 번 200·세션 유지, 첫 영상 중 끊기 → done·조각 1개, 첫 조각 전 끊기 → error·롤백, 대기 중 턴 취소 → LLM 생략, TTS 스레드 SystemExit → error 5 · idle 이행(D31) — 예전 연락처 다음 통화에 교체, 생성 실패·교체 실패면 예전 idle 유지·통화 진행, 이행 중 재시작해도 예전 idle 사용 가능, 연달은 두 통화는 한 번만, 실패 재시도는 새 버전 기록·잔여물 삭제, 폴백·고속 경로 끔이면 버전 1, 2회 실패 뒤 중단·성공 시 초기화, 고속 경로 없으면 세지 않고 건너뜀, 새 연락처는 이행 안 함 11 — 53), `test_pipeline.py`(`split_segments` — 이으면 원문·모든 조각에 말할 글자·최소/최대 길이·문장 끝을 넘지 않음·결정적·잘게 쪼개지 않음·예측 틈 2초 미만·짧은 응답 한 조각·짧은 첫 문장·줄바꿈·쉼표 우선·꼬리 묶기·이모지/기호·닫는 따옴표/괄호 앞 문장 끝·전각 부호 25, `run_turn` — 조각 파일명·단계 순서·첫/둘째 조각 TTS·영상 실패·`should_stop`(시작 전·첫 음성 대기 중·첫 조각 뒤·다 보낸 뒤)·생산자 join·선행 상한·SystemExit 감싸기·막힌 생산자 정리 17 — 42), `test_render.py`(`feather_mask` 5 · `paste_rect` 6 · `expand_frames` 7 · `encoder_args` 2 · `render_video`를 실제 ffmpeg·가짜 생성기로 — step별 프레임 수·크기, 1프레임, 자리만 칠함, 오디오 스트림 유무, 빈 계수, 쓸 수 없는 경로·없는 인코더 → `RenderError` + 프로세스 남지 않음 8 · 인코더 프로세스 — stderr 파일·꼬리, kill 뒤 wait·모두 닫힘 2 · idle(D31) — `idle_motion`·`blink_ratio`·`blink_starts`·`idle_coeff` 16 — 46), `test_avatar.py`(고속 경로 성공·`frame_step` 전달·`RenderError`/아무 예외 폴백·`FAST_RENDER` 끔·`FaceNotFoundError` 전파·둘 다 실패 → `AvatarError`·keypoint import 실패면 고속 경로 생략 8 · idle(D31) — 새 방식 1개·기본 개수 1·실패 시 그 클립만 잡음 팰린드롬·고속 경로 없으면 바로 예전 방식·`legacy_paths`·`fallback=False`·얼굴 없음 전파·`fast_render_unavailable` 8 — 16 — `render_video`·SadTalker 는 목) — 합계 211(D31; D30 175). `test_render.py`는 torch(CPU)를 import하고, 그 안의 `render_video` 테스트는 ffmpeg(`media.get_ffmpeg_exe`)이 없으면 건너뛴다. 서버 import가 torch를 끌어오지 않아 약 1초.
 - 정적 게이트: `npm run build`, `python -m py_compile backend/*.py`. 변경마다 적대적 리뷰.
 - live(GPU·브라우저 필요)는 `RUNBOOK.md` — 5a LLM 경로, 5b 모바일 재생, 5c 딥링크·WS, 6 음성, 6g 트리아지.
 
@@ -482,9 +495,11 @@ output/guests/<gid: 32 hex>/
   contacts/<cid: 12 hex>/
     contact.json                     {id, name, my_name, created_at, last_called_at, call_count,
                                       persona_done, persona_analyzed, persona_fields|null,
-                                      state: preparing|ready|error, error}   (idle_total 은 저장 안 함 — 읽을 때 IDLE_VIDEO_COUNT)
+                                      state: preparing|ready|error, error,
+                                      idle_version(D31 — 없으면 1), idle_migrate_failures(D31 — 없으면 0, API 응답에는 없음)}
+                                      (idle_total 은 저장 안 함 — 읽을 때 IDLE_VIDEO_COUNT)
     source.jpg · ref_audio.wav       정규화본 (D25 prepare_*)
-    idle_0.mp4 · idle_1.mp4 · _3dmm/  한 번 만든 대기 영상·3DMM 캐시 (idle_N.wav 무음은 서빙 안 함)
+    idle_0.mp4 · _3dmm/  한 번 만든 대기 영상(D31부터 루프 1개 — 예전 연락처의 idle_1.mp4·잡음 wav는 이행 때 삭제)·3DMM 캐시 (wav는 서빙 안 함)
 output/sessions/<sid>/               통화별 응답 wav/mp4 (TTL 1시간, 지금과 같음)
 ```
 - 대화 원문과 원문이 든 정적 폴백 프롬프트는 디스크에 쓰지 않는다 — 연락처 객체의 메모리 필드로만 두어 서버가 살아 있는 동안의 통화에 쓴다. 재시작 뒤에는 저장된 분석 필드로 프롬프트를 다시 만들고, 분석이 없으면 이름만 넣은 기본 프롬프트를 쓴다.

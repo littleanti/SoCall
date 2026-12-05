@@ -284,7 +284,7 @@ class ContactFlowTests(TempDirCase):
             self.addCleanup(delattr, pool, "submit")
         self.addCleanup(lambda: concurrent.futures.wait(self.futures, timeout=10))
 
-    def fake_idle(self, src, out, count, on_video):
+    def fake_idle(self, src, out, count, on_video, legacy_paths=None):
         self.idle_calls += 1
         self.gate.wait(5)
         paths = []
@@ -340,7 +340,7 @@ class ContactFlowTests(TempDirCase):
         self.assertEqual(r2.json()["state"], "ready")
         self.assertEqual(self.idle_calls, 1)
         idle = self.client.get(f"/api/idle/{r2.json()['session_id']}").json()["idle_videos"]
-        self.assertEqual(len(idle), 2)
+        self.assertEqual(len(idle), 1)   # 한 개짜리 주기 루프 (LOG D31)
         self.assertEqual(self.client.get(idle[0]).content, b"v")
 
         # 디스크에는 대화 원문·프롬프트가 없다(DR-6)
@@ -738,6 +738,213 @@ class CleanupTests(TempDirCase):
         self.assertNotIn(busy.id, removed)
         self.assertIsNone(self.store.get_guest(self.guest.id))
         self.assertIsNotNone(self.store.get_guest(busy.id))
+
+
+class IdleMigrationTests(TempDirCase):
+    """예전 방식 idle(2개·잡음)을 가진 연락처 → 다음 통화 때 한 개짜리 루프로 한 번 다시 만든다 (LOG D31)."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.gate = threading.Event()
+        self.gate.set()
+        self.fail = None
+        self.legacy = False   # True 면 예전 방식으로 폴백해 만든 것처럼 알린다
+        unavailable = mock.patch.object(session_manager, "fast_render_unavailable", return_value=False)
+        for p in (mock.patch.object(session_manager, "generate_idle_videos", side_effect=self.fake_idle),
+                  mock.patch.object(session_manager, "FAST_RENDER", True),   # .env 설정과 무관하게
+                  unavailable):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.wait_gpu)   # 목을 풀기 전에 큐를 비운다
+
+    def fake_idle(self, src, out, count, on_video=None, fallback=True, legacy_paths=None):
+        self.calls.append({"out": out, "count": count, "fallback": fallback})
+        self.gate.wait(5)
+        if self.fail is not None:
+            raise self.fail
+        paths = []
+        for k in range(count):
+            paths.append(os.path.join(out, f"idle_{k}.mp4"))
+            self.write(paths[-1], b"legacy" if self.legacy else b"new")
+            if self.legacy and legacy_paths is not None:
+                legacy_paths.append(paths[-1])
+            if on_video is not None:
+                on_video(k + 1)
+        return paths
+
+    @staticmethod
+    def write(path, data):
+        with open(path, "wb") as f:
+            f.write(data)
+
+    def read(self, name):
+        with open(os.path.join(self.contact.dir, name), "rb") as f:
+            return f.read()
+
+    def wait_gpu(self):
+        server.manager._gpu.submit(lambda: None).result(timeout=10)   # 워커 하나 — 앞에 넣은 일이 다 끝났다
+
+    def make_old_contact(self, state=guest_store.STATE_READY):
+        c = self.store.new_contact(self.guest, "엄마")
+        for name, data in (("source.jpg", b"jpg"), ("ref_audio.wav", b"voice"), ("idle_0.mp4", b"old0"),
+                           ("idle_1.mp4", b"old1"), ("idle_0.wav", b"w"), ("idle_1.wav", b"w")):
+            self.write(os.path.join(c.dir, name), data)
+        c.state, c.persona_done = state, True
+        c.idle_done = c.idle_total if state == guest_store.STATE_READY else 0
+        self.store.save_contact(c)   # idle_version 은 기본값 1(예전 방식)
+        self.contact = c
+        return c
+
+    def call(self):
+        return server.manager.start_call(self.guest.id, self.contact.id)
+
+    def test_old_contact_is_regenerated_and_swapped_in_on_the_next_call(self):
+        c = self.make_old_contact()
+        s = self.call()
+        self.assertEqual(s.state, guest_store.STATE_PREPARING)              # 준비 화면 수 초
+        self.wait_gpu()
+        self.assertEqual(self.calls, [{"out": os.path.join(c.dir, ".idle_new"), "count": 1, "fallback": False}])
+        self.assertEqual((c.state, c.idle_version, c.idle_total, c.idle_done),
+                         (guest_store.STATE_READY, session_manager.IDLE_VERSION, 1, 1))
+        self.assertEqual(self.read("idle_0.mp4"), b"new")
+        self.assertEqual(sorted(n for n in os.listdir(c.dir) if "idle" in n), ["idle_0.mp4"])   # 남은 영상·wav·임시 폴더 없음
+        state = self.client.get(f"/api/session/{s.session_id}").json()
+        self.assertEqual((state["state"], state["idle_done"], state["idle_total"]), ("ready", 1, 1))
+        idle = self.client.get(f"/api/idle/{s.session_id}").json()["idle_videos"]
+        self.assertEqual(idle, [f"/media/{s.session_id}/idle_0.mp4"])
+        self.assertEqual(self.client.get(idle[0]).content, b"new")
+        self.assertEqual(GuestStore(self.store.root).get_contact(self.guest.id, c.id).idle_version,
+                         session_manager.IDLE_VERSION)                       # 디스크에도 새 판
+        again = self.call()                                                  # 다음 통화는 바로 ready
+        self.assertEqual(again.state, guest_store.STATE_READY)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_failed_regeneration_keeps_the_old_idle_and_the_call_proceeds(self):
+        c = self.make_old_contact()
+        self.fail = RuntimeError("cuda oom")
+        with self.assertLogs("session_manager", "ERROR"):
+            s = self.call()
+            self.wait_gpu()
+        self.assertEqual((c.state, c.idle_version), (guest_store.STATE_READY, 1))   # 판은 그대로
+        self.assertEqual(s.state, guest_store.STATE_READY)
+        self.assertEqual(s.idle_videos, [os.path.join(c.dir, "idle_0.mp4")])
+        self.assertEqual(self.read("idle_0.mp4"), b"old0")
+        self.assertFalse(os.path.exists(os.path.join(c.dir, ".idle_new")))
+        self.fail = None
+        self.call()                                                          # 다음 통화 때 다시 시도
+        self.wait_gpu()
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(c.idle_version, session_manager.IDLE_VERSION)
+
+    def test_swap_failure_after_generation_keeps_the_old_idle(self):
+        c = self.make_old_contact()
+        with mock.patch.object(session_manager, "generate_idle_videos",
+                               return_value=[os.path.join(c.dir, ".idle_new", "missing.mp4")]), \
+                self.assertLogs("session_manager", "ERROR"):
+            s = self.call()
+            self.wait_gpu()
+        self.assertEqual((c.state, c.idle_version, s.state), (guest_store.STATE_READY, 1, guest_store.STATE_READY))
+        self.assertEqual(self.read("idle_0.mp4"), b"old0")
+
+    def test_restart_during_regeneration_leaves_the_old_idle_usable(self):
+        c = self.make_old_contact()
+        self.gate.clear()
+        self.call()
+        fresh = GuestStore(self.store.root).get_contact(self.guest.id, c.id)   # 만드는 도중 죽고 다시 켬
+        self.gate.set()
+        self.assertEqual((fresh.state, fresh.idle_version), (guest_store.STATE_READY, 1))
+        self.assertTrue(fresh.idle_ready())
+
+    def test_two_quick_calls_regenerate_only_once(self):
+        c = self.make_old_contact()
+        self.gate.clear()
+        s1, s2 = self.call(), self.call()
+        self.assertEqual((s1.state, s2.state), (guest_store.STATE_PREPARING, guest_store.STATE_PREPARING))
+        self.gate.set()
+        self.wait_gpu()
+        self.assertEqual(len(self.calls), 1)
+        for s in (s1, s2):
+            self.assertEqual(s.state, guest_store.STATE_READY)
+            self.assertEqual(s.idle_videos, [os.path.join(c.dir, "idle_0.mp4")])
+
+    def test_failed_old_contact_retry_records_the_new_version_and_removes_leftovers(self):
+        c = self.make_old_contact(state=guest_store.STATE_ERROR)
+        self.call()
+        self.wait_gpu()
+        self.assertEqual(self.calls[0]["out"], c.dir)       # 실패한 연락처는 그 자리에서 다시 만든다(예전 것이 없으니)
+        self.assertTrue(self.calls[0]["fallback"])
+        self.assertEqual((c.state, c.idle_version), (guest_store.STATE_READY, session_manager.IDLE_VERSION))
+        self.assertEqual(sorted(n for n in os.listdir(c.dir) if "idle" in n), ["idle_0.mp4"])
+
+    def test_fallback_made_idle_keeps_version_1_and_is_retried_once_on_the_next_call(self):
+        """_prepare_idle(새 연락처·실패 재시도 공통)이 예전 방식으로 폴백하면 판 1 — 그 통화 안에서는 다시 만들지 않는다."""
+        c = self.make_old_contact(state=guest_store.STATE_ERROR)
+        self.legacy = True
+        s = self.call()
+        self.wait_gpu()
+        self.assertEqual((c.state, c.idle_version, s.state), (guest_store.STATE_READY, 1, guest_store.STATE_READY))
+        self.assertEqual(len(self.calls), 1)                 # 같은 통화에서 이행이 따라 돌지 않는다(반복 없음)
+        self.assertEqual(GuestStore(self.store.root).get_contact(self.guest.id, c.id).idle_version, 1)
+        self.legacy = False
+        self.call()                                          # 다음 통화 — 기존 이행 경로로 한 번
+        self.wait_gpu()
+        self.assertEqual(self.calls[1]["fallback"], False)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual((c.idle_version, self.read("idle_0.mp4")), (session_manager.IDLE_VERSION, b"new"))
+
+    def test_fast_render_off_records_version_1_without_retrying_every_call(self):
+        c = self.make_old_contact()
+        with mock.patch.object(session_manager, "FAST_RENDER", False):
+            for _ in range(2):
+                self.assertEqual(self.call().state, guest_store.STATE_READY)
+            self.wait_gpu()
+        self.assertEqual((self.calls, c.idle_version), ([], 1))
+        self.call()                                          # 고속 경로를 다시 켜면 다음 통화 때 이행
+        self.wait_gpu()
+        self.assertEqual((len(self.calls), c.idle_version), (1, session_manager.IDLE_VERSION))
+
+    def test_migration_stops_after_two_failures_and_the_counter_resets_on_success(self):
+        c = self.make_old_contact()
+        self.fail = RuntimeError("paste_rect: 얼굴이 사진 가장자리")
+        with self.assertLogs("session_manager", "ERROR"):
+            self.call()
+            self.wait_gpu()
+        self.assertEqual(c.idle_migrate_failures, 1)
+        with self.assertLogs("session_manager", "WARNING") as logs:
+            self.call()
+            self.wait_gpu()
+        self.assertEqual(sum("gave up" in r.getMessage() for r in logs.records if r.levelname == "WARNING"), 1)
+        with self.assertNoLogs("session_manager", "WARNING"):          # 상한 — 더 시도하지 않고 바로 ready
+            self.assertEqual(self.call().state, guest_store.STATE_READY)
+            self.wait_gpu()
+        self.assertEqual((len(self.calls), c.idle_version), (2, 1))
+        self.assertEqual(GuestStore(self.store.root).get_contact(self.guest.id, c.id).idle_migrate_failures, 2)
+        c.idle_migrate_failures, self.fail = 1, None                      # 한 번 실패한 뒤 성공하면 처음부터
+        self.call()
+        self.wait_gpu()
+        self.assertEqual((c.idle_version, c.idle_migrate_failures), (session_manager.IDLE_VERSION, 0))
+
+    def test_globally_unavailable_fast_path_skips_migration_without_counting(self):
+        c = self.make_old_contact()
+        session_manager.fast_render_unavailable.return_value = True   # 이미 불러온 모듈에 keypoint_transformation 없음
+        self.assertEqual(self.call().state, guest_store.STATE_READY)
+        self.wait_gpu()
+        self.assertEqual((self.calls, c.idle_migrate_failures), ([], 0))
+        # 통화를 걸 때는 몰랐고(아직 import 전) 시도하다 알게 된 경우도 세지 않는다
+        session_manager.fast_render_unavailable.side_effect = [False, True]
+        self.fail = AvatarError("고속 렌더 경로를 쓸 수 없어 idle 루프를 만들지 못했어요")
+        with self.assertLogs("session_manager", "ERROR"):
+            self.call()
+            self.wait_gpu()
+        self.assertEqual((len(self.calls), c.idle_migrate_failures, c.idle_version), (1, 0, 1))
+
+    def test_new_contacts_are_not_migrated(self):
+        c = self.make_old_contact()
+        c.idle_version = session_manager.IDLE_VERSION
+        self.assertEqual(self.call().state, guest_store.STATE_READY)
+        self.wait_gpu()
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":

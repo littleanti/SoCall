@@ -59,7 +59,7 @@ SoCall/
 | `backend/pipeline.py` | 한 턴 오케스트레이터 `run_turn(on_stage, on_segment)` — `llm` → 문장 조각(`split_segments`)마다 `tts` → `avatar`, 조각이 준비되는 대로 먼저 내보냄(다음 조각 TTS는 별 스레드에서 선행). 조각은 첫 말 시간과 조각 사이 틈을 함께 줄이도록 낱말 사이에서 나눔(첫 조각 ≤ 24자, 조각 12~40자, 문장 끝은 닫는 따옴표·괄호 뒤와 전각 부호도 인식). 통화를 끊으면(`should_stop`) 남은 조각을 만들지 않음. UI 무의존, 첫 조각 전 실패는 예외 |
 | `backend/llm.py` | Gemini REST 호출 + 서버 키 풀 로테이션(429·타임아웃·5xx 시 다음 키) |
 | `backend/persona.py` | 카카오톡 대화 파싱, 페르소나 분석(`analyze_persona`), 통화 프롬프트(`build_call_persona_prompt`), 진입점 `resolve_persona`(실패 시 정적 폴백) |
-| `backend/tts.py` · `avatar.py` · `media.py` · `compat.py` | XTTS v2 합성 / SadTalker 영상·idle / ffmpeg H.264 / PyTorch 호환 패치. 무거운 라이브러리는 첫 사용 때 import |
+| `backend/tts.py` · `avatar.py` · `media.py` · `compat.py` | XTTS v2 합성 / SadTalker 영상·idle(8초 주기 루프 1개 — 무음 표정 + 깜빡임 + 작은 머리 흔들림, 고속 경로를 못 쓰면 예전 잡음·팰린드롬 방식) / ffmpeg H.264 / PyTorch 호환 패치. 무거운 라이브러리는 첫 사용 때 import |
 | `backend/render.py` | 고속 렌더 경로 — 소스 계산물 캐시·fp16·세 프레임마다 하나 생성(`RENDER_FRAME_STEP` 3, 사이는 보간)·GPU 붙여넣기·ffmpeg 1회 인코딩. `avatar.animate_avatar`가 먼저 쓰고 실패하면 SadTalker 원래 경로로 폴백(`SOCALL_FAST_RENDER=0`이면 끔) |
 | `backend/config.py` | 모든 경로(`SESSION_DIR`, `GUEST_DIR`, `SADTALKER_DIR`, `DIST_DIR` 등)와 모델·서버·한도 설정 집중 관리 |
 | `frontend/` | React 18 + TS + Vite + Tailwind 모바일 SPA. `npm run build` 산출물(`frontend/dist/`)을 FastAPI가 서빙 |
@@ -102,7 +102,7 @@ SoCall/
 │  │  - 아래 두 작업을 백그라운드 병렬 실행(WS session_state)│   │
 │  │  - analyze_persona() → 대화 내역 분석 후 동적 시스템 │   │
 │  │    프롬프트 (대화가 없거나 실패하면 기본·정적 폴백)   │   │
-│  │  - generate_idle_videos() → idle 영상 2개 생성       │   │
+│  │  - generate_idle_videos() → idle 루프 1개 생성       │   │
 │  │  - 준비된 연락처에 다시 걸면 바로 ready (0.06초)     │   │
 │  └──────────┬───────────────────────────────────────────┘   │
 │             │ navigate → /call/{session_id} (클라이언트 라우팅)│
@@ -115,7 +115,7 @@ SoCall/
 │  │  ┌─ 초기화 ──────────────────────────┐               │   │
 │  │  │ - idle 영상 프리로드 (Blob URL)   │               │   │
 │  │  │ - WebSocket 연결                  │               │   │
-│  │  │ - idle 영상 순환 재생 시작        │               │   │
+│  │  │ - idle 루프 하나 반복 재생        │               │   │
 │  │  └───────────────────────────────────┘               │   │
 │  │                                                      │   │
 │  │  상태 머신: IDLE ⇄ WAITING → PLAYING → IDLE          │   │
@@ -294,9 +294,11 @@ npm run dev
 | `TTS_MODEL` | `xtts_v2` | Coqui TTS 모델 |
 | `TTS_LANGUAGE` | `ko` | TTS 언어 (한국어) |
 | `SADTALKER_DIR` | `./SadTalker` | SadTalker 경로 |
-| `IDLE_VIDEO_COUNT` | `2` | 생성할 idle 영상 수 (팰린드롬 루프) |
-| `IDLE_DURATION_SEC` | `3.0` | idle 영상 길이 (초) |
-| `NOISE_AMPLITUDE` | `0.002` | idle용 화이트노이즈 진폭 |
+| `IDLE_VIDEO_COUNT` | `1` | 생성할 idle 영상 수 (주기 루프 한 개를 `<video loop>`로 재생) |
+| `IDLE_DURATION_SEC` | `8.0` | idle 루프 길이 (초) |
+| `IDLE_SWAY_YAW` / `_PITCH` / `_ROLL` | `0.04` / `0.02` / `0.01` | idle 머리 흔들림 진폭 (rad, `.env`로 변경 가능) |
+| `IDLE_VERSION` | `2` | idle 만드는 방식의 판 — 연락처의 판이 낮으면 다음 통화 때 한 번 다시 만듦 |
+| `NOISE_AMPLITUDE` | `0.002` | 예전 방식 idle(고속 경로를 못 쓸 때의 폴백)용 화이트노이즈 진폭 |
 | `SESSION_TTL_S` | `3600` | 마지막 활동 후 세션 보관 시간(작업 중이면 보류) |
 | `MAX_PHOTO_BYTES` / `MAX_AUDIO_BYTES` | `15MB` / `30MB` | 업로드 상한 |
 | `MAX_MESSAGE_CHARS` | `500` | 통화 메시지 1건 상한 |

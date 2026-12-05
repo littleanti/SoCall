@@ -72,7 +72,7 @@ class GuestStoreTests(unittest.TestCase):
     def test_restart_normalizes_interrupted_preparation(self):
         g = self.store.create_guest()
         done = self._contact(g, "준비끝", idle_files=2, state=STATE_PREPARING)
-        half = self._contact(g, "반쯤", idle_files=1, state=STATE_PREPARING)
+        half = self._contact(g, "반쯤", idle_files=guest_store.IDLE_VIDEO_COUNT - 1, state=STATE_PREPARING)
         lost = self._contact(g, "영상없음", idle_files=0, state=STATE_READY)
         fresh = GuestStore(self.root)
         self.assertEqual(fresh.get_contact(g.id, done.id).state, STATE_READY)
@@ -84,6 +84,26 @@ class GuestStoreTests(unittest.TestCase):
                 self.assertIn("다시", got.error)
         # 정규화 결과는 디스크에도 반영된다
         self.assertEqual(GuestStore(self.root).get_contact(g.id, half.id).state, STATE_ERROR)
+
+    def test_idle_version_defaults_to_1_for_old_files_and_round_trips(self):
+        """D31 이전 contact.json 에는 idle_version 이 없다 — 예전 방식(1)으로 읽고, 저장한 값은 다시 읽힌다."""
+        g = self.store.create_guest()
+        old = self._contact(g, "예전", idle_files=1)
+        path = os.path.join(old.dir, "contact.json")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        del data["idle_version"], data["idle_migrate_failures"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        new = self._contact(g, "새", idle_files=1, idle_version=2, idle_migrate_failures=2)
+        fresh = GuestStore(self.root)
+        loaded_old = fresh.get_contact(g.id, old.id)
+        self.assertEqual((loaded_old.idle_version, loaded_old.idle_migrate_failures), (1, 0))
+        self.assertEqual(loaded_old.state, STATE_READY)          # 예전 영상으로 그대로 걸 수 있다
+        loaded_new = fresh.get_contact(g.id, new.id)
+        self.assertEqual((loaded_new.idle_version, loaded_new.idle_migrate_failures), (2, 2))
+        for key in ("idle_version", "idle_migrate_failures"):
+            self.assertNotIn(key, loaded_old.public())           # 응답 형식은 그대로
 
     def test_contact_limit_and_order(self):
         g = self.store.create_guest()

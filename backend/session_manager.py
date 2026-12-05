@@ -25,8 +25,11 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import Callable
 
-from avatar import AvatarError, FaceNotFoundError
-from config import GUEST_DIR, GUEST_TTL_S, IDLE_VIDEO_COUNT, PERSONA_ANALYSIS_MAX_CHARS, SESSION_DIR, SESSION_TTL_S
+from avatar import AvatarError, FaceNotFoundError, fast_render_unavailable
+from config import (
+    FAST_RENDER, GUEST_DIR, GUEST_TTL_S, IDLE_VERSION, IDLE_VIDEO_COUNT, PERSONA_ANALYSIS_MAX_CHARS, SESSION_DIR,
+    SESSION_TTL_S,
+)
 from guest_store import (  # noqa: F401 (ContactLimitError·GuestNotFound 재노출)
     STATE_ERROR, STATE_PREPARING, STATE_READY, Contact, ContactLimitError, Guest, GuestNotFound, GuestStore,
 )
@@ -43,6 +46,26 @@ _USER_FACING_ERRORS = (LLMError, TTSError, AvatarError)
 _GENERIC_ERROR = "응답을 만드는 중 문제가 생겼어요. 다시 말씀해 주세요."
 _GENERIC_PREP_ERROR = "통화 준비 중 문제가 생겼어요. 홈에서 다시 걸어 주세요."
 _IDLE_FILE_RE = re.compile(r"idle_(\d{1,2})\.mp4")
+_IDLE_LEFTOVER_RE = re.compile(r"idle_\d{1,2}(?:_fwd)?\.(?:mp4|wav)")   # 예전 방식이 남긴 영상·잡음 wav 까지
+_IDLE_TMP_DIR = ".idle_new"   # 대기 영상을 다시 만들 때의 임시 폴더(연락처 폴더 안 — 바꿔 끼우기가 같은 디스크의 os.replace)
+# 연락처 하나에서 다시 만들기가 이만큼 잇달아 실패하면 그만둔다 — 사진 탓(얼굴이 가장자리 등)이면 통화마다
+# 준비 화면 + GPU 워커 시간(다른 세션이 기다린다)만 쓴다
+_IDLE_MIGRATE_MAX_FAILURES = 2
+
+
+def _remove_idle_leftovers(contact: Contact) -> None:
+    """지금 쓰는 대기 영상(idle_0 … idle_{total-1}.mp4) 밖의 idle 파일(예전의 idle_1.mp4·잡음 wav)을 지운다."""
+    keep = {os.path.basename(p) for p in contact.idle_videos}
+    try:
+        names = os.listdir(contact.dir)
+    except OSError:
+        return
+    for name in names:
+        if _IDLE_LEFTOVER_RE.fullmatch(name) and name not in keep:
+            try:
+                os.remove(os.path.join(contact.dir, name))
+            except OSError:   # 열린 파일(Windows) 등 — 서빙하지 않는 파일이라 남아도 된다
+                logger.warning("idle leftover not removed (contact %s): %s", contact.id, name)
 
 
 class SessionNotReady(Exception):
@@ -233,10 +256,14 @@ class SessionManager:
                 contact.idle_done = done
             self._contact_changed(contact)
 
+        legacy: list[str] = []
         try:
-            generate_idle_videos(contact.source_image, contact.dir, count=contact.idle_total, on_video=on_video)
+            generate_idle_videos(contact.source_image, contact.dir, count=contact.idle_total, on_video=on_video,
+                                 legacy_paths=legacy)
             # 성공했는데 파일이 모자라면(출력 경로 문제) preparing 에 갇히지 않게 실패로 — 다시 걸면 다시 만든다
             error = None if contact.idle_ready() or contact.deleted else _GENERIC_PREP_ERROR
+            if error is None and not contact.deleted:
+                _remove_idle_leftovers(contact)   # 실패했던 예전 연락처를 다시 만든 경우 남은 idle_1.mp4 등
         except FaceNotFoundError as e:   # 사용자에게 보여 줄 문구(정면 사진 안내)
             error = str(e)
         except AvatarError as e:         # SadTalker 미설치·실행 오류 — 경로·로그가 섞여 있어 화면·디스크에는 고정 문구
@@ -248,11 +275,55 @@ class SessionManager:
         with self._lock:
             if error is None:
                 contact.idle_done = contact.idle_total
+                # 예전 방식으로 폴백해 만든 영상이면 예전 판(1) — 다음 통화 때 _migrate_idle 이 한 번 다시 시도한다
+                contact.idle_version = 1 if legacy else IDLE_VERSION
+                contact.idle_migrate_failures = 0   # 영상을 새로 만들었으니 다시 만들기 시도도 처음부터
             else:
                 contact.state = STATE_ERROR
                 contact.error = error
             self._update_contact_locked(contact)
         self.store.purge_deleted(contact)   # 준비 중에 지워졌으면 SadTalker 가 다시 만든 폴더를 치운다
+        self._contact_changed(contact)
+
+    def _migrate_idle(self, contact: Contact) -> None:
+        """예전 방식 대기 영상을 새 방식(한 개짜리 주기 루프)으로 한 번 다시 만든다(LOG D31). GPU 워커에서.
+
+        임시 폴더에 만들고 성공했을 때만 바꿔 끼운다(같은 폴더 안 os.replace — 반쯤 바뀐 상태가 없다). 만들다 실패하거나
+        바꾸기 전에 죽어도 예전 영상이 그대로라 통화는 그것으로 이어진다 — 판(idle_version)을 올리지 않아 다음 통화 때 다시.
+        예전 방식으로의 폴백은 하지 않는다(예전 것을 예전 것으로 바꾸는 셈이고 판만 잘못 올라간다).
+        """
+        tmp_dir = os.path.join(contact.dir, _IDLE_TMP_DIR)
+        swapped = False
+        try:
+            os.makedirs(tmp_dir, exist_ok=True)
+            made = generate_idle_videos(contact.source_image, tmp_dir, count=contact.idle_total, fallback=False)
+            if not contact.deleted:
+                for src, dst in zip(made, contact.idle_videos):
+                    os.replace(src, dst)
+                swapped = True
+                _remove_idle_leftovers(contact)
+        except Exception:
+            logger.exception("idle migration failed (contact %s) — keeping the old idle video", contact.id)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        gave_up = False
+        with self._lock:
+            if swapped:
+                contact.idle_version = IDLE_VERSION
+                contact.idle_migrate_failures = 0
+            elif not contact.deleted and not fast_render_unavailable():   # 고속 경로가 전역으로 없으면 이 연락처 탓이 아니다
+                contact.idle_migrate_failures += 1
+                gave_up = contact.idle_migrate_failures == _IDLE_MIGRATE_MAX_FAILURES
+            if contact.idle_ready() or contact.deleted:
+                contact.idle_done = contact.idle_total   # 새 것이든 예전 것이든 대기 영상이 있다 → ready
+            else:   # 예전 영상마저 없다 — preparing 에 갇히지 않게 실패로(다시 걸면 처음부터 만든다)
+                contact.state = STATE_ERROR
+                contact.error = _GENERIC_PREP_ERROR
+            self._update_contact_locked(contact)
+        if gave_up:
+            logger.warning("idle migration gave up after %d failures (contact %s) — keeping the old idle video",
+                           _IDLE_MIGRATE_MAX_FAILURES, contact.id)
+        self.store.purge_deleted(contact)
         self._contact_changed(contact)
 
     def _update_contact_locked(self, contact: Contact) -> None:
@@ -317,7 +388,12 @@ class SessionManager:
                 raise ContactNotFound(contact_id)
             os.makedirs(session_dir, exist_ok=True)
             retry = contact.state == STATE_ERROR   # 확인과 재시작을 한 락 안에서 — 두 번 눌러도 한 번만 다시 만든다
-            if retry:
+            # 예전 방식 대기 영상이면 새 방식으로 한 번 다시(LOG D31). preparing 으로 바꾸므로 곧이은 통화는 같은 준비를 기다린다.
+            # 고속 경로를 설정으로 껐으면(SOCALL_FAST_RENDER=0) 예전 방식이 의도된 결과 — 통화마다 시도하지 않는다(켜면 다음 통화 때).
+            # 고속 경로가 전역으로 없거나(import 실패) 이 연락처에서 잇달아 실패했으면 시도하지 않는다
+            migrate = (contact.state == STATE_READY and contact.idle_version < IDLE_VERSION and FAST_RENDER
+                       and contact.idle_migrate_failures < _IDLE_MIGRATE_MAX_FAILURES and not fast_render_unavailable())
+            if retry or migrate:
                 self._begin_preparation_locked(contact, reset_persona=False)
             session = Session(
                 session_id=session_id, session_dir=session_dir, persona=contact.prompt(),
@@ -331,6 +407,8 @@ class SessionManager:
             self._sessions[session_id] = session
         if retry:
             self._gpu.submit(self._prepare_idle, contact)
+        elif migrate:
+            self._gpu.submit(self._migrate_idle, contact)
         return session
 
     def delete_contact(self, guest_id: str, contact_id: str) -> list[str] | None:

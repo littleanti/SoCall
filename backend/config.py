@@ -104,9 +104,15 @@ RENDER_ENCODER = os.getenv("RENDER_ENCODER", "libx264")       # libx264 | h264_n
 RENDER_CRF = int(os.getenv("RENDER_CRF", "23"))               # 클수록 작고 거칠다(예전 재인코딩은 20)
 
 # === Idle 영상 설정 ===
-IDLE_VIDEO_COUNT = 2   # 팰린드롬 루프(정방향+역방향)라 2개면 충분 — 준비 시간 단축 (LOG D25)
-IDLE_DURATION_SEC = 3.0
-NOISE_AMPLITUDE = 0.002
+# 음성 없이 만든 한 개짜리 주기 루프(<video loop>) — 처음과 끝이 같은 자세라 되감아도 이어진다 (LOG D31)
+IDLE_VIDEO_COUNT = 1
+IDLE_DURATION_SEC = 8.0
+# 머리 흔들림 진폭(3DMM 각도, 라디안). 0 이면 깜빡임만. 루프 경계가 어긋나 보이면 줄인다
+IDLE_SWAY_YAW = _env_float("IDLE_SWAY_YAW", 0.04)
+IDLE_SWAY_PITCH = _env_float("IDLE_SWAY_PITCH", 0.02)
+IDLE_SWAY_ROLL = _env_float("IDLE_SWAY_ROLL", 0.01)
+IDLE_VERSION = 2       # idle 만드는 방식의 판. 연락처의 idle_version 이 이보다 낮으면 다음 통화 때 다시 만든다
+NOISE_AMPLITUDE = 0.002   # 고속 경로가 없거나 실패할 때의 예전 방식(잡음 wav + 팰린드롬)
 
 # === 디렉토리 자동 생성 ===
 os.makedirs(OUTPUT_DIR, exist_ok=True)
