@@ -48,7 +48,7 @@ _send_locks: dict[str, asyncio.Lock] = {}
 
 SESSION_ID_RE = re.compile(r"[0-9a-f]{12}")
 # 클라이언트에 내주는 파일만 — 원본 목소리(ref_audio.wav)·idle 무음 wav 는 서빙하지 않는다(LOG D24).
-MEDIA_FILE_RE = re.compile(r"(?:idle_\d{1,2}\.(mp4)|response_[0-9a-f]{8}\.(mp4|wav)|source\.(jpg))")
+MEDIA_FILE_RE = re.compile(r"(?:idle_\d{1,2}\.(mp4)|response_[0-9a-f]{8}_\d{2}\.(mp4|wav)|source\.(jpg))")
 WS_CLOSE_NOT_FOUND = 4404  # 세션 없음 — 클라이언트는 재연결하지 않는다
 MEDIA_TYPES = {"mp4": "video/mp4", "wav": "audio/wav", "jpg": "image/jpeg"}
 _MB = 1024 * 1024
@@ -67,11 +67,24 @@ def _error(message: str, status: int) -> JSONResponse:
 # 작업 완료 푸시 (SessionManager 리스너 → 이벤트 루프)
 # ──────────────────────────────────────────────
 
+def segment_payload(session_id: str, segment: dict) -> dict:
+    """응답 조각 하나의 클라이언트용 표현 (LOG D30)."""
+    return {
+        "index": segment["index"],
+        "video_url": f"/media/{session_id}/{segment['video_filename']}",
+        "audio_url": f"/media/{session_id}/{segment['audio_filename']}",
+        "text": segment["text"],
+    }
+
+
+def job_segment_message(session_id: str, job: Job, segment: dict) -> dict:
+    return {"type": "job_segment", "job_id": job.job_id, **segment_payload(session_id, segment)}
+
+
 def job_complete_message(session_id: str, job: Job) -> dict:
     msg = {"type": "job_complete", "job_id": job.job_id, "status": job.status}
     if job.status == "done":
-        msg["video_url"] = f"/media/{session_id}/{job.video_filename}"
-        msg["audio_url"] = f"/media/{session_id}/{job.audio_filename}"
+        msg["segments"] = [segment_payload(session_id, s) for s in list(job.segments)]
         msg["response_text"] = job.response_text
     elif job.status == "error":
         msg["error"] = job.error
@@ -97,9 +110,11 @@ def _push(session_id: str, msg: dict) -> None:
         coro.close()
 
 
-def _on_job_update(session_id: str, job: Job) -> None:
-    """GPU 워커 스레드에서 불린다 — 단계 진입은 job_stage, 끝나면 job_complete."""
-    if job.status in ("done", "error"):
+def _on_job_update(session_id: str, job: Job, segment: dict | None = None) -> None:
+    """GPU 워커 스레드에서 불린다 — 단계 진입은 job_stage, 조각 준비는 job_segment, 끝나면 job_complete."""
+    if segment is not None:
+        _push(session_id, job_segment_message(session_id, job, segment))
+    elif job.status in ("done", "error"):
         _push(session_id, job_complete_message(session_id, job))
     elif job.stage:
         _push(session_id, job_stage_message(job))
@@ -476,6 +491,16 @@ async def get_session_state(session_id: str, request: Request):
     return JSONResponse(session.state_payload())
 
 
+@app.post("/api/session/{session_id}/end")
+async def end_call(session_id: str, request: Request):
+    """통화 끊기 — 진행 중·대기 중 응답 턴의 남은 조각을 만들지 않는다. 본문 없음, 여러 번 불러도 200 {"ok": true}.
+    세션은 지우지 않는다(만료 정리가 치운다). 남의 세션·없는 세션은 404."""
+    if manager.get_session(session_id, touch=False, owner=_owner(request.cookies)) is None:
+        return _error("통화가 끝났거나 찾을 수 없어요.", 404)
+    manager.end_call(session_id)
+    return JSONResponse({"ok": True})
+
+
 @app.get("/api/idle/{session_id}")
 async def get_idle_videos(session_id: str, request: Request):
     """idle 영상 URL 목록"""
@@ -527,8 +552,9 @@ async def get_status(session_id: str, job_id: str, request: Request):
     msg = job_complete_message(session_id, job)
     msg.pop("type")
     msg.pop("job_id")
-    if job.active:  # 진행 중이면 단계·선표시 텍스트도 (WS 미연결 폴링 경로, LOG D24)
+    if job.active:  # 진행 중이면 단계·선표시 텍스트·지금까지 준비된 조각도 (WS 미연결 폴링 경로, LOG D24·D30)
         msg["stage"] = job.stage
+        msg["segments"] = [segment_payload(session_id, s) for s in list(job.segments)]
         if job.response_text:
             msg["response_text"] = job.response_text
     return JSONResponse(msg)

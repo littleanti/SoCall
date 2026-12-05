@@ -25,11 +25,12 @@ import server  # noqa: E402
 server.WARMUP_ON_START = False  # lifespan 이 TTS·SadTalker 를 올리지 않게 (LOG D25)
 import guest_store  # noqa: E402
 import session_manager  # noqa: E402
+import pipeline  # noqa: E402
 from avatar import AvatarError, FaceNotFoundError  # noqa: E402
 from config import GUEST_COOKIE  # noqa: E402
 from guest_store import GuestStore  # noqa: E402
 from persona import PersonaResult  # noqa: E402
-from pipeline import TurnResult, STAGE_LLM, STAGE_TTS, STAGE_VIDEO  # noqa: E402
+from pipeline import Segment, TurnResult, STAGE_LLM, STAGE_TTS, STAGE_VIDEO  # noqa: E402
 from session_manager import Job, Session, SessionManager  # noqa: E402
 
 SID = "0123456789ab"
@@ -118,12 +119,14 @@ class MediaTests(TempDirCase):
     def test_serves_only_client_facing_files(self):
         # 응답 영상·음성은 세션 폴더에서. 원본 목소리·idle 무음 wav 는 파일이 있어도 404 (LOG D24)
         d = os.path.join(self.tmp, SID)
-        for name in ("response_0a1b2c3d.wav", "ref_audio.wav", "idle_0.wav"):
+        for name in ("response_0a1b2c3d_00.wav", "response_0a1b2c3d.mp4", "ref_audio.wav", "idle_0.wav"):
             with open(os.path.join(d, name), "wb") as f:
                 f.write(b"data")
-        r = self.client.get(f"/media/{SID}/response_0a1b2c3d.wav")
+        r = self.client.get(f"/media/{SID}/response_0a1b2c3d_00.wav")
         self.assertEqual((r.status_code, r.headers["content-type"]), (200, "audio/wav"))
-        for name in ("ref_audio.wav", "idle_0.wav", "response_xyz.mp4", "source.png"):
+        # 조각 번호 없는 옛 이름(response_<8hex>.mp4)은 파일이 있어도 404 (LOG D30)
+        for name in ("ref_audio.wav", "idle_0.wav", "response_xyz.mp4", "response_0a1b2c3d.mp4",
+                     "response_0a1b2c3d_0.mp4", "response_0a1b2c3d_000.mp4", "source.png"):
             with self.subTest(name=name):
                 self.assertEqual(asyncio.run(server.serve_media(SID, name, _req(self.guest.id))).status_code, 404)
 
@@ -478,14 +481,22 @@ class MessageTests(TempDirCase):
                 self.assertIn("error", r.json())
 
     def test_job_stages_then_completion_are_pushed_over_ws_in_order(self):
-        """폴링 없이 SessionManager 리스너 → WS 로 job_stage(llm·tts·video) → job_complete 순서."""
+        """폴링 없이 SessionManager 리스너 → WS 로 job_stage(llm·tts·video) → job_segment ×2 → job_complete 순서."""
         stages = []
+        texts = ["반가워.", "잘 지냈어?"]
+        status_in_flight = {}
 
-        def fake_run_turn(*, on_stage, turn_id, **_):
+        def fake_run_turn(*, on_stage, on_segment, turn_id, **_):
             for st in (STAGE_LLM, STAGE_TTS, STAGE_VIDEO):
-                on_stage(st, None if st == STAGE_LLM else "반가워")
+                on_stage(st, None if st == STAGE_LLM else " ".join(texts))
                 stages.append(st)
-            return TurnResult("반가워", f"response_{turn_id}.wav", f"response_{turn_id}.mp4")
+            segs = [Segment(i, t, f"response_{turn_id}_{i:02d}.wav", f"response_{turn_id}_{i:02d}.mp4")
+                    for i, t in enumerate(texts)]
+            on_segment(segs[0])
+            # 첫 조각 뒤 진행 중 상태 조회 — 지금까지 준비된 조각이 보여야 한다
+            status_in_flight.update(self.client.get(f"/api/status/{SID}/{turn_id}").json())
+            on_segment(segs[1])
+            return TurnResult(" ".join(texts), segs)
 
         session = self.add_session(server.manager)
         with mock.patch.object(session_manager, "run_turn", side_effect=fake_run_turn), \
@@ -493,16 +504,82 @@ class MessageTests(TempDirCase):
             r = client.post("/api/message", json={"session_id": SID, "text": " 안녕 "})
             self.assertEqual(r.status_code, 200)
             job_id = r.json()["job_id"]
-            msgs = [ws.receive_json() for _ in range(4)]
-        self.assertEqual([m["type"] for m in msgs], ["job_stage"] * 3 + ["job_complete"])
+            msgs = [ws.receive_json() for _ in range(6)]
+            done_status = client.get(f"/api/status/{SID}/{job_id}").json()
+        self.assertEqual([m["type"] for m in msgs], ["job_stage"] * 3 + ["job_segment"] * 2 + ["job_complete"])
         self.assertEqual([m.get("stage") for m in msgs[:3]], [STAGE_LLM, STAGE_TTS, STAGE_VIDEO])
-        self.assertEqual(msgs[1]["response_text"], "반가워")              # TTS 단계에서 텍스트 선표시
-        msg = msgs[3]
+        self.assertEqual(msgs[1]["response_text"], "반가워. 잘 지냈어?")      # TTS 단계에서 전문 선표시
+        for i, m in enumerate(msgs[3:5]):
+            self.assertEqual(m["job_id"], job_id)
+            self.assertEqual(m["index"], i)
+            self.assertEqual(m["text"], texts[i])
+            self.assertEqual(m["video_url"], f"/media/{SID}/response_{job_id}_{i:02d}.mp4")
+            self.assertEqual(m["audio_url"], f"/media/{SID}/response_{job_id}_{i:02d}.wav")
+        msg = msgs[5]
         self.assertEqual((msg["job_id"], msg["status"]), (job_id, "done"))
-        self.assertEqual(msg["video_url"], f"/media/{SID}/response_{job_id}.mp4")
+        self.assertEqual(msg["response_text"], "반가워. 잘 지냈어?")
+        self.assertEqual([s["video_url"] for s in msg["segments"]],
+                         [f"/media/{SID}/response_{job_id}_{i:02d}.mp4" for i in range(2)])
+        self.assertNotIn("video_url", msg)                                   # 최상위 단일 영상은 없다
+        self.assertNotIn("audio_url", msg)
         self.assertEqual(stages, [STAGE_LLM, STAGE_TTS, STAGE_VIDEO])
         self.assertEqual(session.conversation_history,
-                         [{"role": "user", "content": "안녕"}, {"role": "assistant", "content": "반가워"}])
+                         [{"role": "user", "content": "안녕"}, {"role": "assistant", "content": "반가워. 잘 지냈어?"}])
+        self.assertEqual(status_in_flight["status"], "processing")
+        self.assertEqual([s["index"] for s in status_in_flight["segments"]], [0])   # 진행 중: 지금까지 조각
+        self.assertEqual(done_status["status"], "done")
+        self.assertEqual(len(done_status["segments"]), 2)
+
+    def _run_with_result(self, run_turn_impl):
+        """_run_pipeline 을 run_turn 대체 구현으로 직접 돌려 (session, job) 을 돌려준다."""
+        session = self.add_session(server.manager)
+        job = Job(job_id="j1")
+        session.jobs["j1"] = job
+        session.conversation_history.append({"role": "user", "content": "안녕"})
+        with mock.patch.object(session_manager, "run_turn", side_effect=run_turn_impl):
+            server.manager._run_pipeline(session, job)
+        return session, job
+
+    def test_partial_result_rewrites_assistant_history_to_delivered_text(self):
+        def partial(*, on_stage, on_segment, **_):
+            on_stage(STAGE_TTS, "첫째. 둘째.")                # 전문이 먼저 history 에 들어간다
+            seg = Segment(0, "첫째.", "response_j1_00.wav", "response_j1_00.mp4")
+            on_segment(seg)
+            return TurnResult("첫째.", [seg])               # 둘째 조각은 실패로 빠짐
+
+        session, job = self._run_with_result(partial)
+        self.assertEqual(job.status, "done")
+        self.assertEqual(job.response_text, "첫째.")
+        self.assertEqual(session.conversation_history[-1], {"role": "assistant", "content": "첫째."})
+        self.assertEqual(len(session.conversation_history), 2)
+
+    def test_result_without_segments_is_error_and_rolled_back(self):
+        def empty(*, on_stage, **_):
+            on_stage(STAGE_TTS, "답")
+            return TurnResult("", [])
+
+        with self.assertLogs("session_manager", "ERROR"):
+            session, job = self._run_with_result(empty)
+        self.assertEqual(job.status, "error")
+        self.assertTrue(job.error)
+        self.assertNotIn("no segments", job.error)                           # 내부 사유는 노출 안 함
+        self.assertEqual(session.conversation_history, [{"role": "user", "content": "안녕"}])   # 이 턴의 응답만 제거
+
+    def test_job_listener_receives_segment_as_third_argument(self):
+        calls = []
+
+        def run(*, on_stage, on_segment, **_):
+            on_stage(STAGE_LLM, None)
+            seg = Segment(0, "안녕.", "response_j1_00.wav", "response_j1_00.mp4")
+            on_segment(seg)
+            return TurnResult("안녕.", [seg])
+
+        server.manager.set_job_listener(lambda sid, job, seg: calls.append((job.status, seg)))
+        self.addCleanup(server.manager.set_job_listener, None)
+        self._run_with_result(run)
+        self.assertEqual([c[1] is not None for c in calls], [False, True, False])   # stage, segment, complete
+        self.assertEqual(calls[1][1]["video_filename"], "response_j1_00.mp4")
+        self.assertEqual(calls[-1][0], "done")
 
     def test_unexpected_error_is_generic(self):
         session = self.add_session(server.manager)
@@ -531,6 +608,99 @@ class MessageTests(TempDirCase):
         job = session.jobs[job_id]
         self.assertEqual((job.status, job.error), ("error", "음성 합성 실패"))
         self.assertEqual(session.conversation_history, [earlier])    # 이 턴의 user·assistant 만 제거
+
+
+class EndCallTests(TempDirCase):
+    """통화 끊기 POST /api/session/{sid}/end — 진행 중·대기 중 턴의 남은 조각을 만들지 않는다. 세션은 남는다."""
+
+    TEXT = "첫 번째 문장이에요. 두 번째 문장이에요. 세 번째 문장도 있어요."
+
+    def hang_up(self):
+        self.assertEqual(self.client.post(f"/api/session/{SID}/end").status_code, 200)
+
+    def run_turn_with(self, tts=None, video=None):
+        """진짜 run_turn(LLM·TTS·영상만 가짜)으로 submit_message → _run_pipeline 을 이 스레드에서 돌린다."""
+        session = self.add_session(server.manager)
+        mgr = server.manager
+        with mock.patch.object(pipeline, "generate_response", return_value=self.TEXT), \
+                mock.patch.object(pipeline, "synthesize_voice", side_effect=tts) as tts_mock, \
+                mock.patch.object(pipeline, "animate_avatar", side_effect=video) as video_mock, \
+                mock.patch.object(mgr._gpu, "submit", side_effect=lambda fn, *a: fn(*a)):
+            job_id = mgr.submit_message(SID, "안녕")
+        return session, session.jobs[job_id], tts_mock, video_mock
+
+    def test_owner_only_404_idempotent_and_session_is_kept(self):
+        session = self.add_session(server.manager)
+        session.jobs["a1"] = Job(job_id="a1", status="processing")
+        session.jobs["a2"] = Job(job_id="a2")                                # 대기 중
+        session.jobs["d1"] = Job(job_id="d1", status="done")
+        other = self.client_for(self.store.create_guest().id)
+        for client, sid in ((other, SID), (self.client_for(None), SID), (self.client, "ffffffffffff")):
+            with self.subTest(sid=sid):
+                self.assertEqual(client.post(f"/api/session/{sid}/end").status_code, 404)
+        r = self.client.post(f"/api/session/{SID}/end", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(r.status_code, 403)
+        self.assertFalse(any(j.cancelled for j in session.jobs.values()))   # 남의·교차 사이트 요청은 아무것도 바꾸지 않는다
+        for _ in range(2):                                                   # 두 번 불러도 같다
+            r = self.client.post(f"/api/session/{SID}/end")
+            self.assertEqual((r.status_code, r.json()), (200, {"ok": True}))
+        self.assertEqual({k: j.cancelled for k, j in session.jobs.items()}, {"a1": True, "a2": True, "d1": False})
+        self.assertIs(server.manager.get_session(SID), session)              # 세션·폴더는 남는다
+        self.assertTrue(os.path.isdir(session.session_dir))
+        self.add_session(server.manager, "aaaaaaaaaaaa")                     # 턴이 없는 세션도 200
+        self.assertEqual(self.client.post("/api/session/aaaaaaaaaaaa/end").status_code, 200)
+
+    def test_hang_up_during_first_video_is_done_with_delivered_segment_only(self):
+        parts = pipeline.split_segments(self.TEXT)
+        self.assertGreaterEqual(len(parts), 2)
+
+        def video(src, wav, output_path):
+            if output_path.endswith("_00.mp4"):
+                self.hang_up()            # 첫 영상을 만드는 중에 끊음 — 이 조각은 끝까지 만들어 내보낸다
+
+        session, job, _, video_mock = self.run_turn_with(video=video)
+        self.assertEqual(job.status, "done")
+        self.assertEqual([s["index"] for s in job.segments], [0])
+        self.assertEqual(job.response_text, parts[0])
+        self.assertEqual(video_mock.call_count, 1)                           # 다음 조각 영상은 만들지 않았다
+        self.assertEqual(session.conversation_history,
+                         [{"role": "user", "content": "안녕"}, {"role": "assistant", "content": parts[0]}])
+
+    def test_hang_up_before_first_segment_is_error_and_rolled_back(self):
+        def tts(text, ref, out):
+            if out.endswith("_00.wav"):
+                self.hang_up()            # 첫 음성을 만드는 중에 끊음
+
+        with self.assertLogs("session_manager", "ERROR"):
+            session, job, tts_mock, video_mock = self.run_turn_with(tts=tts)
+        self.assertEqual(job.status, "error")
+        self.assertEqual(job.segments, [])
+        video_mock.assert_not_called()
+        self.assertEqual(tts_mock.call_count, 1)                             # 다음 조각 음성도 만들지 않았다
+        self.assertEqual(session.conversation_history, [])                   # 이 턴의 user·assistant 모두 되돌림
+
+    def test_queued_turn_cancelled_before_start_skips_llm(self):
+        session = self.add_session(server.manager)
+        mgr = server.manager
+        queued = []
+        with mock.patch.object(mgr._gpu, "submit", side_effect=lambda fn, *a: queued.append((fn, a))):
+            job_id = mgr.submit_message(SID, "안녕")
+        self.hang_up()
+        with mock.patch.object(pipeline, "generate_response") as llm, self.assertLogs("session_manager", "ERROR"):
+            fn, args = queued[0]
+            fn(*args)
+        llm.assert_not_called()
+        self.assertEqual(session.jobs[job_id].status, "error")
+        self.assertEqual(session.conversation_history, [])
+
+    def test_system_exit_in_tts_thread_ends_the_job_in_error(self):
+        def tts(text, ref, out):
+            raise SystemExit(1)           # 라이브러리 안의 sys.exit — 작업이 processing 에 갇히면 안 된다
+
+        with self.assertLogs("session_manager", "ERROR"):
+            session, job, _, _ = self.run_turn_with(tts=tts)
+        self.assertEqual((job.status, job.error), ("error", session_manager._GENERIC_ERROR))
+        self.assertEqual(session.conversation_history, [])
 
 
 class CleanupTests(TempDirCase):

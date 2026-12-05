@@ -59,11 +59,12 @@ class Job:
     status: str = "pending"  # pending → processing → done | error
     stage: str | None = None  # processing 중 현재 단계: llm | tts | video
     response_text: str | None = None
-    video_filename: str | None = None
-    audio_filename: str | None = None
+    # 준비된 응답 조각 [{index, text, audio_filename, video_filename}] — 만들어지는 대로 늘어난다(LOG D30)
+    segments: list = field(default_factory=list)
     error: str | None = None
     # 이 턴이 conversation_history 에 넣은 dict 들 — 실패 시 identity 로 되돌린다.
     history_refs: list = field(default_factory=list, repr=False)
+    cancelled: bool = False  # 통화를 끊음(end_call) — 남은 조각을 만들지 않는다. SessionManager._lock 안에서 읽고 쓴다
 
     @property
     def active(self) -> bool:
@@ -111,7 +112,7 @@ class Session:
         return payload
 
 
-JobListener = Callable[[str, Job], None]
+JobListener = Callable[[str, Job, dict | None], None]   # (세션, 작업, 방금 준비된 조각 또는 None)
 SessionListener = Callable[[str, Session], None]
 
 
@@ -127,7 +128,7 @@ class SessionManager:
 
     # ── 리스너 ──
     def set_job_listener(self, listener: JobListener | None) -> None:
-        """작업 상태가 바뀔 때(단계 진입·완료·오류) 워커 스레드에서 부를 함수를 등록한다."""
+        """작업 상태가 바뀔 때(단계 진입·조각 준비·완료·오류) 워커 스레드에서 부를 함수를 등록한다."""
         self._job_listener = listener
 
     def set_session_listener(self, listener: SessionListener | None) -> None:
@@ -400,16 +401,28 @@ class SessionManager:
 
     def _run_pipeline(self, session: Session, job: Job) -> None:
         job.status = "processing"
+        reply: dict = {"role": "assistant", "content": ""}
 
         def on_stage(stage: str, text: str | None) -> None:
             job.stage = stage
             if stage == STAGE_TTS and text is not None:
                 job.response_text = text
-                reply = {"role": "assistant", "content": text}
+                reply["content"] = text
                 job.history_refs.append(reply)
                 with self._lock:
                     session.conversation_history.append(reply)
-            self._call(self._job_listener, session.session_id, job)
+            self._call(self._job_listener, session.session_id, job, None)
+
+        def on_segment(segment) -> None:   # 조각 하나(음성 + 영상) 준비 — 바로 알린다(LOG D30)
+            entry = {"index": segment.index, "text": segment.text,
+                     "audio_filename": segment.audio_filename, "video_filename": segment.video_filename}
+            job.segments.append(entry)
+            session.last_active = time.time()
+            self._call(self._job_listener, session.session_id, job, entry)
+
+        def should_stop() -> bool:   # 통화를 끊었거나(end_call) 연락처·게스트를 지워 세션이 사라졌으면 남은 조각을 만들지 않는다
+            with self._lock:
+                return job.cancelled or self._sessions.get(session.session_id) is not session
 
         try:
             result = run_turn(
@@ -420,10 +433,14 @@ class SessionManager:
                 out_dir=session.session_dir,
                 turn_id=job.job_id,
                 on_stage=on_stage,
+                on_segment=on_segment,
+                should_stop=should_stop,
             )
+            if not result.segments:   # 조각이 하나도 없으면(첫 조각 전에 끊음·세션 삭제) 들려준 말이 없다 — 실패로 되돌린다
+                raise RuntimeError("turn produced no segments")
+            with self._lock:   # 중간에 실패했으면 내보낸 조각까지만 대화 기록에 남긴다
+                reply["content"] = result.response_text
             job.response_text = result.response_text
-            job.audio_filename = result.audio_filename
-            job.video_filename = result.video_filename
             job.status = "done"
         except Exception as e:
             if isinstance(e, _USER_FACING_ERRORS):
@@ -435,7 +452,7 @@ class SessionManager:
             job.status = "error"
         finally:
             session.last_active = time.time()
-        self._call(self._job_listener, session.session_id, job)
+        self._call(self._job_listener, session.session_id, job, None)
 
     def _rollback(self, session: Session, job: Job) -> None:
         """실패한 턴이 넣은 메시지만 identity 로 지운다(큐의 다른 턴 메시지는 건드리지 않는다)."""
@@ -449,6 +466,22 @@ class SessionManager:
         if session is None:
             return None
         return session.jobs.get(job_id)
+
+    def end_call(self, session_id: str) -> bool:
+        """통화를 끊는다 — 그 세션의 진행 중·대기 중 응답 턴을 취소해 남은 조각을 만들지 않는다(여러 번 불러도 같다).
+
+        세션·파일은 지우지 않는다(만료 정리가 치운다). 취소된 턴은 run_turn 이 다음 확인 때 멈추고, 결과는 부분 결과
+        규칙을 따른다 — 조각을 하나라도 내보냈으면 done(내보낸 말까지), 아니면 error + 대화 기록 되돌리기.
+        없는 세션이면 False.
+        """
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return False
+            for job in session.jobs.values():
+                if job.active:
+                    job.cancelled = True
+        return True
 
     # ── 만료 ──
     def cleanup_expired(self, ttl: float = SESSION_TTL_S, now: float | None = None) -> list[str]:

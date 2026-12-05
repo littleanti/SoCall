@@ -2,13 +2,16 @@
 //
 // 준비: loading → preparing("전화 거는 중...") → ready | error, 세션 없음 → missing (LOG D24)
 // 통화: IDLE ⇄ WAITING(llm → tts → video) → PLAYING → IDLE   (음성: LISTENING → WAITING → PLAYING → LISTENING)
+// 응답은 문장 조각으로 온다(LOG D30): 첫 조각이 오면 바로 PLAYING — 조각마다 음성 디코드 + 영상 큐에 넣고,
+// 완료(onDone)에서 말풍선을 실제 전달된 글로 맞춘 뒤 큐를 봉한다. 큐가 다 끝나면(onResponseEnded) IDLE.
+// 끊기(종료 버튼·화면 이탈)는 POST /api/session/{sid}/end 로 서버의 응답 생성도 멈춘다(보내고 잊기, LOG D30 리뷰).
 // 역할 분담:
-// - hooks/useSessionSocket  WS 1개 — session_state·job_stage·job_complete 를 각 훅에 나눠 준다
+// - hooks/useSessionSocket  WS 1개 — session_state·job_stage·job_segment·job_complete 를 각 훅에 나눠 준다
 // - hooks/useSessionPrep    준비 상태(GET + WS + 2s 폴링)
-// - hooks/useJobRunner      POST /api/message → 단계·완료 (+ 폴링 안전망), busy 판단
+// - hooks/useJobRunner      POST /api/message → 단계·조각·완료 (+ 폴링 안전망), busy 판단
 // - hooks/useVoiceInput     Web Speech 반-이중 루프 (B1~B5)
 // - hooks/useWebAudio       응답 음성 재생 (AudioContext 는 제스처 안에서 동기 unlock)
-// - components/VideoStage   idle 더블 버퍼 + 응답 영상 크로스페이드 (화면 전체)
+// - components/VideoStage   idle 더블 버퍼 + 응답 조각 큐 (화면 전체)
 // 화면(LOG D28 — 영상통화형): 영상이 화면 전체, 위에 이름·시간·상태·자막 켬/끔 → 마지막 대화 자막(CallCaptions),
 // 아래에 글자 모드에서만 입력창 → 버튼 줄(CallControls). 지난 대화는 "대화 기록" 시트(HistorySheet)에서만.
 // 자막을 위에 두는 이유: 세로 사진을 화면 높이에 맞추면 입이 화면 60~70% 높이에 와서, 아래 자막은 입을 가린다(FaceTime도 위).
@@ -75,8 +78,10 @@ export default function CallPage() {
   const speechSupported = speechSupport === 'ok';
 
   const stageRef = useRef<VideoStageHandle>(null);
-  const turnRef = useRef<{ userId: number; replyId: number | null } | null>(null); // 진행 중 턴의 말풍선
+  // 진행 중 턴의 말풍선 · 첫 조각을 받았는지(speaking)
+  const turnRef = useRef<{ userId: number; replyId: number | null; speaking: boolean } | null>(null);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const endedSidRef = useRef<string | null>(null); // 이미 끊은 세션 — endCall 을 두 번 보내지 않게
   const audio = useWebAudio();
   const prep = useSessionPrep(sessionId);
 
@@ -86,33 +91,59 @@ export default function CallPage() {
     return id;
   }, []);
 
+  // 진행 중 턴의 응답 말풍선을 text 로 맞춘다 — 없으면 만들고 있으면 고친다(서버가 처음 보낸 전체 글보다
+  // 실제 전달된 글이 짧을 수 있다 — LOG D30).
+  const setReplyText = useCallback(
+    (text: string) => {
+      const turn = turnRef.current;
+      if (!turn || !text) return;
+      if (turn.replyId === null) {
+        turn.replyId = appendMessage('assistant', text);
+        return;
+      }
+      const id = turn.replyId;
+      setMessages((cur) =>
+        cur.some((m) => m.id === id && m.text !== text) ? cur.map((m) => (m.id === id ? { ...m, text } : m)) : cur,
+      );
+    },
+    [appendMessage],
+  );
+
   const jobs = useJobRunner({
     sessionId,
     isWsOpen: () => socket.isOpen(),
     onStage: (stage, text) => {
       setStatus(STAGE_STATUS[stage] ?? '응답을 준비하고 있어요...');
-      const turn = turnRef.current;
-      if (text && turn && turn.replyId === null) turn.replyId = appendMessage('assistant', text); // 선표시
+      if (text) setReplyText(text); // 선표시
     },
-    onDone: ({ videoUrl, audioUrl, responseText }) => {
-      setLoading(false);
-      setStatus('말하는 중...');
+    // 조각이 오는 대로 재생 큐에 넣는다(LOG D30). 첫 조각에서 대기 표시를 끈다.
+    onSegment: ({ videoUrl, audioUrl, text }) => {
       const turn = turnRef.current;
-      if (turn && turn.replyId === null && responseText) turn.replyId = appendMessage('assistant', responseText);
-      turnRef.current = null;
+      if (!turn?.speaking) {
+        if (turn) turn.speaking = true;
+        setLoading(false);
+        setStatus('말하는 중...');
+      }
+      if (turn && turn.replyId === null && text) turn.replyId = appendMessage('assistant', text);
       // 음성을 먼저 디코드해 두고 영상이 흐르기 시작하면(playing) 바로 소리를 낸다(LOG D25 A/V 싱크).
-      // 영상 로딩은 그동안 병렬로 진행된다(gate 는 재생 시작만 늦춘다).
+      // 영상 로딩은 그동안 병렬로 진행된다(gate 는 재생 시작만 늦춘다). 앞 조각 소리는 끊지 않는다.
       let buffer: AudioBuffer | null = null;
       const gate = audio.loadAudio(audioUrl).then((b) => {
         buffer = b;
       });
-      stageRef.current?.playResponse(
+      stageRef.current?.enqueueResponse(
         videoUrl,
         () => {
           if (buffer) audio.playBuffer(buffer);
         },
         gate,
       );
+    },
+    // 더 올 조각 없음 — 말풍선을 실제 전달된 글로 맞추고 큐를 봉한다. 큐가 다 끝나면 handleResponseEnded.
+    onDone: ({ responseText }) => {
+      setReplyText(responseText);
+      turnRef.current = null;
+      stageRef.current?.sealResponse();
     },
     onError: (errText, httpStatus) => {
       setLoading(false);
@@ -169,7 +200,7 @@ export default function CallPage() {
         userId = appendMessage('user', text);
         setInput('');
       }
-      turnRef.current = { userId, replyId: null };
+      turnRef.current = { userId, replyId: null, speaking: false };
       setLoading(true);
       setStatus('응답을 준비하고 있어요...');
       setSending(true);
@@ -356,7 +387,30 @@ export default function CallPage() {
     [],
   );
 
+  // 통화 끊기 → 서버의 응답 생성도 멈춘다(보내고 잊기 — 실패해도 나가는 건 막지 않는다, LOG D30 리뷰)
+  const hangUp = useCallback((sid: string | undefined) => {
+    if (!sid || endedSidRef.current === sid) return;
+    endedSidRef.current = sid;
+    api.endCall(sid);
+  }, []);
+
+  // 종료 버튼 없이 화면을 떠나도(뒤로 가기·다른 경로) 끊는다. StrictMode 개발 이중 마운트(정리→곧바로 다시 마운트)에선
+  // 끊지 않게, 정리 뒤 같은 세션으로 다시 마운트되지 않았을 때만 보낸다.
+  const mountedSidRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!sessionId) return;
+    const sid = sessionId;
+    mountedSidRef.current = sid;
+    return () => {
+      mountedSidRef.current = null;
+      setTimeout(() => {
+        if (mountedSidRef.current !== sid) hangUp(sid);
+      }, 0);
+    };
+  }, [sessionId, hangUp]);
+
   const goHome = useCallback(() => {
+    hangUp(sessionId);
     audio.stopAudio();
     voice.stop();
     jobs.close();
@@ -365,7 +419,7 @@ export default function CallPage() {
     if (startedAt !== null)
       pushToast(`통화를 마쳤어요 · ${spokenDuration(Math.floor((Date.now() - startedAt) / 1000))}`, 'info');
     navigate('/');
-  }, [audio, voice, jobs, socket, navigate, pushToast]);
+  }, [sessionId, hangUp, audio, voice, jobs, socket, navigate, pushToast]);
 
   const handleEndCall = useCallback(() => {
     if (!confirmEnd) {

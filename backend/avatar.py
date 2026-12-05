@@ -7,6 +7,7 @@ SadTalker 내부 모듈(torch 포함)은 첫 사용 때 import 한다 — 서버
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import sys
@@ -21,8 +22,12 @@ import compat
 from config import (
     SADTALKER_DIR, SADTALKER_CHECKPOINT_DIR, SADTALKER_RESULT_DIR, SADTALKER_PREPROCESS,
     OUTPUT_DIR, IDLE_DURATION_SEC, NOISE_AMPLITUDE, SADTALKER_BATCH_SIZE, SADTALKER_ENHANCER,
+    FAST_RENDER, RENDER_FRAME_STEP,
 )
 from media import make_palindrome_loop, transcode_to_h264
+import render
+
+logger = logging.getLogger(__name__)
 
 
 class AvatarError(Exception):
@@ -72,6 +77,11 @@ def _import_sadtalker():
         from src.utils.init_path import init_path
     except ImportError:
         return False
+    try:   # 고속 경로(render.py)만 쓴다 — 없으면 None 으로 두어 고속 경로가 실패 → 기존 경로로 폴백(기존 경로는 살린다)
+        from src.facerender.modules.make_animation import keypoint_transformation
+    except ImportError:
+        logger.warning("SadTalker keypoint_transformation import failed — fast render disabled, using the stock path")
+        keypoint_transformation = None
     return {
         "CropAndExtract": CropAndExtract,
         "Audio2Coeff": Audio2Coeff,
@@ -79,6 +89,7 @@ def _import_sadtalker():
         "get_data": get_data,
         "get_facerender_data": get_facerender_data,
         "init_path": init_path,
+        "keypoint_transformation": keypoint_transformation,
     }
 
 
@@ -139,8 +150,32 @@ def _put_source_cache(pic_path: str, value) -> None:
             _source_cache.popitem(last=False)
 
 
-def animate_avatar(source_image: str, driven_audio: str, output_path: str | None = None) -> str:
+# 고속 경로용 소스 계산물(GPU 텐서) LRU — 키는 3DMM 캐시와 같다 (LOG D30)
+_render_cache: "OrderedDict" = OrderedDict()
+
+
+def _render_source(models, st, pic_path: str, first_coeff_path: str, crop_pic_path: str, crop_info):
+    key = _source_key(pic_path)
+    with _source_lock:
+        hit = _render_cache.get(key)
+        if hit is not None:
+            _render_cache.move_to_end(key)
+            return hit
+    value = render.build_source(models, st, pic_path, first_coeff_path, crop_pic_path, crop_info)
+    with _source_lock:
+        _render_cache[key] = value
+        while len(_render_cache) > SOURCE_CACHE_SIZE:
+            _render_cache.popitem(last=False)
+    return value
+
+
+def animate_avatar(source_image: str, driven_audio: str, output_path: str | None = None,
+                   frame_step: int = RENDER_FRAME_STEP) -> str:
     """사진(source_image)을 음성(driven_audio)에 맞춰 말하게 한 mp4 경로를 돌려준다.
+
+    고속 경로(render.py, LOG D30)를 먼저 쓰고, 실패하면 기존 SadTalker 경로로 폴백한다(`SOCALL_FAST_RENDER=0` 이면 항상 기존 경로).
+    frame_step 은 고속 경로에서만 쓴다(N프레임마다 하나만 생성). 응답·idle 영상 모두 여기를 거치므로
+    기본값 RENDER_FRAME_STEP 은 두 영상에 같이 걸린다(generate_idle_videos 도 이 함수를 부른다).
 
     Raises:
         AvatarError: SadTalker 미설치·체크포인트 없음·얼굴 미검출·실행 실패.
@@ -196,6 +231,19 @@ def animate_avatar(source_image: str, driven_audio: str, output_path: str | None
         else:
             first_coeff_path, crop_pic_path, crop_info = cached
 
+        final_path = output_path or (save_dir + ".mp4")
+        os.makedirs(os.path.dirname(os.path.abspath(final_path)), exist_ok=True)
+
+        if FAST_RENDER and st.get("keypoint_transformation") is not None:   # import 가 안 됐으면 시도하지 않는다(턴마다 실패 로그 방지)
+            try:
+                source = _render_source(models, st, pic_path, first_coeff_path, crop_pic_path, crop_info)
+                coeff = render.audio_to_coeff(models, st, source, first_coeff_path, audio_path)
+                render.render_video(models, st, source, coeff, audio_path, final_path, frame_step=frame_step)
+                shutil.rmtree(save_dir, ignore_errors=True)
+                return final_path
+            except Exception:   # 어떤 실패든 기존 경로로 — 느려도 응답은 나간다
+                logger.exception("fast render failed — falling back to the stock SadTalker path")
+
         # audio → coefficients
         batch = st["get_data"](first_coeff_path, audio_path, device, ref_eyeblink_coeff_path=None, still=True)
         coeff_path = audio_to_coeff.generate(batch, save_dir, pose_style=0, ref_pose_coeff_path=None)
@@ -211,8 +259,6 @@ def animate_avatar(source_image: str, driven_audio: str, output_path: str | None
             enhancer=SADTALKER_ENHANCER, background_enhancer=None, preprocess=SADTALKER_PREPROCESS, img_size=256,
         )
 
-        final_path = output_path or (save_dir + ".mp4")
-        os.makedirs(os.path.dirname(os.path.abspath(final_path)), exist_ok=True)
         # 브라우저 호환을 위해 H.264 로 재인코딩 (full 경로 산출물은 mp4v 라 브라우저/VSCode 에서
         # 검은 화면). 실패 시 원본을 그대로 이동(최소한 네이티브 플레이어에서는 재생 가능).
         if transcode_to_h264(result, final_path):

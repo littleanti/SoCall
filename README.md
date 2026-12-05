@@ -15,15 +15,16 @@ SoCall/
 │   ├── server.py           # FastAPI 서버 진입점 (REST/WS + React dist 서빙, 입력 검증)
 │   ├── session_manager.py  # 연락처 준비·통화 세션·작업 상태, GPU 단일 큐, 완료 이벤트, 만료 정리
 │   ├── guest_store.py      # 게스트 계정·연락처 디스크 저장 (output/guests/)
-│   ├── pipeline.py         # 한 턴 오케스트레이터 run_turn (LLM → TTS → 영상)
+│   ├── pipeline.py         # 한 턴 오케스트레이터 run_turn (LLM → 문장 조각마다 TTS → 영상)
 │   ├── llm.py              # Gemini REST 클라이언트 + 키 풀 로테이션
 │   ├── persona.py          # 대화 내역 파싱·페르소나 분석·통화 프롬프트 (torch 무의존)
 │   ├── tts.py              # XTTS v2 목소리 복제 (첫 사용 시 로드)
 │   ├── avatar.py           # SadTalker 토킹헤드·idle 영상 (첫 사용 시 로드)
+│   ├── render.py           # 고속 렌더 경로 (fp16·GPU 붙여넣기·ffmpeg 1회 인코딩, 실패 시 SadTalker 경로)
 │   ├── media.py            # ffmpeg 재인코딩
 │   ├── compat.py           # PyTorch 2.11+ 호환 패치
 │   ├── config.py           # 경로·모델·한도 설정값 (+ backend/.env)
-│   ├── tests/              # unittest (llm·persona·media·tts·guest_store·server, GPU 불필요)
+│   ├── tests/              # unittest (llm·persona·media·tts·guest_store·server·pipeline·render·avatar, GPU 불필요)
 │   └── requirements.txt    # Python 의존성
 ├── frontend/           # React 18 + TS + Vite + Tailwind SPA
 │   ├── index.html
@@ -53,12 +54,13 @@ SoCall/
 | 파일 | 역할 |
 |------|------|
 | `backend/server.py` | FastAPI 웹 서버. REST API, WebSocket 완료 푸시, 미디어 서빙(sid·파일명 검증), 업로드 크기 제한, React `dist/` 정적 서빙 + SPA 딥링크 폴백. 블로킹 작업은 이벤트 루프 밖에서 실행 |
-| `backend/session_manager.py` | 연락처 준비(말투 분석 ∥ 대기 영상, 한 번만)와 통화 세션 생명주기. GPU 단일 큐(`max_workers=1`)로 idle 생성·응답 턴 직렬화, 상태가 바뀌면 리스너(WS 푸시) 호출, 세션 1시간·게스트 30일 만료 |
+| `backend/session_manager.py` | 연락처 준비(말투 분석 ∥ 대기 영상, 한 번만)와 통화 세션 생명주기. GPU 단일 큐(`max_workers=1`)로 idle 생성·응답 턴 직렬화, 상태가 바뀌면 리스너(WS 푸시) 호출, 통화 끊기(`end_call` — 진행 중 작업 취소), 세션 1시간·게스트 30일 만료 |
 | `backend/guest_store.py` | 게스트 계정·연락처 저장(`output/guests/<gid>/`, 원자적 쓰기 + 메모리 캐시). 대화 원문은 쓰지 않는다 |
-| `backend/pipeline.py` | 한 턴 오케스트레이터 `run_turn(on_stage)` — `llm` → `tts` → `avatar`. UI 무의존, 실패는 예외 |
+| `backend/pipeline.py` | 한 턴 오케스트레이터 `run_turn(on_stage, on_segment)` — `llm` → 문장 조각(`split_segments`)마다 `tts` → `avatar`, 조각이 준비되는 대로 먼저 내보냄(다음 조각 TTS는 별 스레드에서 선행). 조각은 첫 말 시간과 조각 사이 틈을 함께 줄이도록 낱말 사이에서 나눔(첫 조각 ≤ 24자, 조각 12~40자, 문장 끝은 닫는 따옴표·괄호 뒤와 전각 부호도 인식). 통화를 끊으면(`should_stop`) 남은 조각을 만들지 않음. UI 무의존, 첫 조각 전 실패는 예외 |
 | `backend/llm.py` | Gemini REST 호출 + 서버 키 풀 로테이션(429·타임아웃·5xx 시 다음 키) |
 | `backend/persona.py` | 카카오톡 대화 파싱, 페르소나 분석(`analyze_persona`), 통화 프롬프트(`build_call_persona_prompt`), 진입점 `resolve_persona`(실패 시 정적 폴백) |
 | `backend/tts.py` · `avatar.py` · `media.py` · `compat.py` | XTTS v2 합성 / SadTalker 영상·idle / ffmpeg H.264 / PyTorch 호환 패치. 무거운 라이브러리는 첫 사용 때 import |
+| `backend/render.py` | 고속 렌더 경로 — 소스 계산물 캐시·fp16·세 프레임마다 하나 생성(`RENDER_FRAME_STEP` 3, 사이는 보간)·GPU 붙여넣기·ffmpeg 1회 인코딩. `avatar.animate_avatar`가 먼저 쓰고 실패하면 SadTalker 원래 경로로 폴백(`SOCALL_FAST_RENDER=0`이면 끔) |
 | `backend/config.py` | 모든 경로(`SESSION_DIR`, `GUEST_DIR`, `SADTALKER_DIR`, `DIST_DIR` 등)와 모델·서버·한도 설정 집중 관리 |
 | `frontend/` | React 18 + TS + Vite + Tailwind 모바일 SPA. `npm run build` 산출물(`frontend/dist/`)을 FastAPI가 서빙 |
 
@@ -136,13 +138,15 @@ SoCall/
 │  │  - Gemini(키 풀 로테이션) → 응답                     │   │
 │  │           │                                          │   │
 │  │           ▼                                          │   │
-│  │  Step 2: TTS 음성 합성 (tts.py)                      │   │
+│  │  Step 2: 문장 조각마다 TTS (tts.py, D30)             │   │
 │  │  - XTTS v2 음성 클로닝                               │   │
-│  │  - 응답 텍스트 + ref_audio.wav → response.wav        │   │
+│  │  - 조각 + ref_audio.wav → response_<id>_<nn>.wav     │   │
+│  │  - 다음 조각 TTS는 앞 조각 영상과 겹쳐 돎            │   │
 │  │           │                                          │   │
 │  │           ▼                                          │   │
-│  │  Step 3: SadTalker 영상 생성 (avatar.py)             │   │
-│  │  - source.jpg + response.wav → response.mp4          │   │
+│  │  Step 3: 조각마다 영상 (avatar.py · render.py)       │   │
+│  │  - source.jpg + 조각 wav → response_<id>_<nn>.mp4    │   │
+│  │  - 고속 경로(fp16·GPU 붙여넣기), 실패 시 SadTalker   │   │
 │  │  - 소스 이미지 3DMM 캐싱 (동일 이미지 재처리 생략)   │   │
 │  └──────────┬───────────────────────────────────────────┘   │
 │             │                                               │
@@ -150,8 +154,8 @@ SoCall/
 │  ┌──────────────────────────────────────────────────────┐   │
 │  │  4. 결과 전달                                        │   │
 │  │                                                      │   │
-│  │  WebSocket 알림 (우선) 또는 폴링 fallback            │   │
-│  │  → 응답 영상 재생 (video + audio 분리)               │   │
+│  │  조각마다 WS job_segment (우선) 또는 폴링 fallback   │   │
+│  │  → 도착하는 대로 이어 재생 (video + audio 분리)      │   │
 │  │  → 재생 완료 시 idle 영상으로 자동 복귀              │   │
 │  └──────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────┘
@@ -185,12 +189,13 @@ SoCall/
 | `GET` | `/api/contacts/{contact_id}/photo` | 연락처 사진 |
 | `POST` | `/api/contacts/{contact_id}/call` | 전화 걸기 → `{session_id, state}` — 준비된 연락처면 `ready` |
 | `GET` | `/api/session/{session_id}` | 준비 상태 `{state: preparing\|ready\|error, persona_done, persona_analyzed, idle_done, idle_total, contact_name, error?}` (없거나 남의 세션이면 404) |
+| `POST` | `/api/session/{session_id}/end` | 통화 끊기(본문 없음) — 진행 중인 응답의 남은 조각 생성을 멈춤(렌더 중이던 조각은 전달). 세션·파일은 그대로. 200 `{"ok": true}`(다시 불러도 200), 없거나 남의 세션이면 404 |
 | `GET` | `/api/idle/{session_id}` | idle 영상 URL 목록 |
 | `POST` | `/api/message` | 사용자 메시지 전송(최대 500자) → GPU 큐에 응답 턴 등록. 준비 중이면 409 |
-| `GET` | `/api/status/{session_id}/{job_id}` | 작업 상태 폴링(진행 중엔 `stage`·`response_text`) |
+| `GET` | `/api/status/{session_id}/{job_id}` | 작업 상태 폴링(진행 중엔 `stage`·`response_text`·지금까지 준비된 `segments`, 완료면 전달된 `segments`·`response_text`) |
 | `GET` | `/api/history/{session_id}` | 대화 기록 조회 |
-| `GET` | `/media/{session_id}/{filename}` | 미디어 파일 서빙 — `idle_N.mp4`·`response_<id>.mp4/wav`·`source.jpg`만(원본 목소리는 비공개) |
-| `WS` | `/ws/{session_id}` | 실시간 알림 — `session_state`(준비 진행) · `job_stage`(llm/tts/video) · `job_complete`. 없는·남의 세션은 close 4404 |
+| `GET` | `/media/{session_id}/{filename}` | 미디어 파일 서빙 — `idle_N.mp4`·`response_<id>_<nn>.mp4/wav`(응답 조각)·`source.jpg`만(원본 목소리는 비공개) |
+| `WS` | `/ws/{session_id}` | 실시간 알림 — `session_state`(준비 진행) · `job_stage`(llm/tts/video) · `job_segment`(응답 조각이 준비될 때마다) · `job_complete`(전달된 조각 목록). 없는·남의 세션은 close 4404 |
 
 > 세션 경로(`/api/session`·`/api/idle`·`/api/message`·`/api/status`·`/api/history`·`/media`·`/ws`)는 그 세션을 만든 게스트의 쿠키로만 열린다.
 | `GET` | `/{full_path:path}` | React SPA 서빙 + 딥링크 폴백 (`frontend/dist/index.html`) |

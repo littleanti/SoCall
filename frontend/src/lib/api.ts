@@ -1,14 +1,23 @@
 // REST API fetch 래퍼 (TRD §5.2 계약).
 // 동일 출처(프로덕션) 또는 Vite proxy(개발)를 통해 백엔드 FastAPI 와 통신한다.
 
+/** 응답 한 조각(문장 묶음) — 서버가 준비되는 대로 index 0,1,2… 순서로 보낸다 (LOG D30). */
+export interface JobSegment {
+  index: number;
+  video_url: string;
+  audio_url: string;
+  text: string;
+}
+
 /** /api/status 응답. job 진행 상태에 따라 필드가 달라진다. */
 export interface JobStatus {
   status: 'pending' | 'processing' | 'done' | 'error' | string;
   /** processing 중 단계 (LOG D24) */
   stage?: 'llm' | 'tts' | 'video' | string | null;
-  video_url?: string;
-  audio_url?: string;
+  /** done 이면 실제로 전달된 응답 전체(중간 실패 시 tts 단계에 보인 글보다 짧을 수 있다) */
   response_text?: string;
+  /** processing: 지금까지 준비된 조각 · done: 전달된 조각 전부 (LOG D30) */
+  segments?: JobSegment[];
   error?: string;
 }
 
@@ -129,6 +138,18 @@ export async function callContact(contactId: string): Promise<{ session_id: stri
 }
 
 export const contactPhotoUrl = (contactId: string) => `/api/contacts/${contactId}/photo`;
+
+/**
+ * 통화 끊기 — 서버가 진행 중인 응답 생성을 멈춘다(멱등, LOG D30 리뷰). 보내고 잊는다:
+ * 화면을 떠나도 요청이 살아남게 keepalive, 오류(404 등)는 무시 — 통화를 나가는 것을 막지 않는다.
+ */
+export function endCall(sessionId: string): void {
+  try {
+    void fetch(`/api/session/${sessionId}/end`, { method: 'POST', keepalive: true }).catch(() => {});
+  } catch {
+    // fetch 자체가 던지는 경우(keepalive 미지원 등)도 무시
+  }
+}
 
 /** 사용자 메시지 제출 → 백그라운드 파이프라인 시작 (Phase 3 에서 사용). */
 export async function sendMessage(sessionId: string, text: string): Promise<{ job_id: string }> {

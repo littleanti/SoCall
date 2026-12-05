@@ -19,10 +19,11 @@
 │ server.py       REST · /media · WS 푸시 · 입력 검증 · 게스트 쿠키 · dist  │
 │ session_manager 연락처 준비·통화 세션/Job, GPU 큐(1) + 리스너 · 만료      │
 │ guest_store.py  게스트·연락처 디스크 저장(output/guests/) + 캐시 (D26)    │
-│ pipeline.py     run_turn: llm → tts → avatar (한 턴 오케스트레이터)       │
+│ pipeline.py     run_turn: llm → 문장 조각마다 tts → avatar (D30)          │
 │ llm.py          Gemini REST 클라이언트 + GeminiKeyPool(로테이션)         │
 │ persona.py      대화 파싱 · 페르소나 분석 · 통화 프롬프트 (torch 무의존)   │
 │ tts.py · avatar.py · media.py · compat.py   XTTS v2 · SadTalker · ffmpeg │
+│ render.py       SadTalker 고속 렌더(fp16·GPU 붙여넣기·1회 인코딩, D30)    │
 │ config.py       구성값 단일 출처 (+ backend/.env: GEMINI_API_KEYS)       │
 └──────────────┬───────────────────────────────────────────────────────┘
                │ HTTPS, x-goog-api-key = 키 풀의 현재 키 (실패 시 다음 키)
@@ -31,7 +32,7 @@
 ```
 - 연산: TTS·SadTalker는 서버 GPU 전용, LLM도 서버 호출(한 턴 = 한 작업).
 - 데이터: 게스트·연락처(정리한 사진·목소리, 이름, 말투 분석 필드, 대기 영상)는 `output/guests/<gid>/`에 보관(30일 미사용 삭제), 통화 세션·대화·키는 프로세스 메모리, 응답 미디어는 `output/sessions/<sid>/`(TTL 1시간). 대화 원문은 디스크에 쓰지 않는다(§13, LOG D26).
-- 동시성: 이벤트 루프에서는 블로킹 작업을 하지 않는다 — 페르소나 분석은 스레드풀, GPU 일(idle·응답 턴)은 단일 GPU 큐. 작업 완료는 GPU 워커가 리스너로 알리고 서버가 루프에 넘겨 WS로 푸시한다(LOG D23).
+- 동시성: 이벤트 루프에서는 블로킹 작업을 하지 않는다 — 페르소나 분석은 스레드풀, GPU 일(idle·응답 턴)은 단일 GPU 큐. 한 턴 안에서는 다음 조각의 TTS가 별 스레드(`tts-ahead`)에서 같은 GPU로 앞 조각 영상과 겹쳐 돌고, 턴이 끝나기 전에 join한다(LOG D30). 작업의 단계·조각·완료는 GPU 워커가 리스너로 알리고 서버가 루프에 넘겨 WS로 푸시한다(LOG D23·D30).
 - 서빙: FastAPI가 API·WS·`frontend/dist`를 같은 출처로 제공.
 
 ## 2. 기술 스택
@@ -42,7 +43,7 @@
 | 세션/작업 | `SessionManager` + `ThreadPoolExecutor(max_workers=1)` |
 | LLM | Gemini REST(`generateContent`)를 `requests`로 직접 호출 + 서버 키 풀 로테이션 (`backend/llm.py`) |
 | TTS | Coqui TTS 0.22.0 `xtts_v2` (저수준 `inference`, 화자 임베딩 캐시) |
-| 토킹헤드 | SadTalker(직접 import, `full` 전처리) + ffmpeg H.264 재인코딩 |
+| 토킹헤드 | SadTalker 가중치(직접 import, `full` 전처리) + 고속 렌더 경로 `render.py`(fp16 autocast·ffmpeg rawvideo 파이프 1회 H.264 인코딩, LOG D30). 실패 시 SadTalker 원래 경로 + ffmpeg H.264 재인코딩 폴백 |
 | GPU | PyTorch 2.11 + CUDA 12.8 (`torch.load`/`torchaudio.load` 호환 패치) |
 | 프론트 | React 18 + TypeScript + Vite 5 + Tailwind 3 + react-router 6 |
 | STT | 브라우저 Web Speech API |
@@ -72,6 +73,14 @@
 | `TTS_SPEED` | env 또는 `1.0` | XTTS `speed` — 어르신용 감속은 청취 확인 후 (D25) |
 | `SADTALKER_BATCH_SIZE` / `SADTALKER_ENHANCER` | env 또는 `2` / env 또는 `None`(`gfpgan`) | facerender 배치·화질 보정 (D25) |
 | `WARMUP_ON_START` | env `SOCALL_WARMUP` ≠ `0` | 시작 시 GPU 큐에 모델 로딩(실측 34.5s) (D25) |
+| `FAST_RENDER` | env `SOCALL_FAST_RENDER` ≠ `0` (기본 켬) | 고속 렌더 경로 `render.py` 사용, `0`이면 항상 SadTalker 원래 경로(seamlessClone·재인코딩) (D30) |
+| `RENDER_BATCH_SIZE` / `RENDER_FP16` | env 또는 `8` / env `RENDER_FP16` ≠ `0` (기본 켬) | 고속 경로 한 번에 만드는 프레임 수 / 생성기 fp16 autocast(CUDA일 때만) (D30) |
+| `RENDER_FRAME_STEP` | env 또는 `3` (최소 1) | 응답·idle 영상 모두: N프레임마다 하나만 생성하고 사이는 lerp — 출력 25fps·길이 그대로, `1`이면 전부 생성. 실측(9.55s 음성) 1 → RTF 1.64 / 2 → 0.84, 입 주변 41.4dB / **3 → 0.57, 39.5dB** / 4 → 0.43, 38.2dB (표는 §3.2). 음성(RTF 0.66)과 같은 GPU에서 합산돼야 조각 사이 틈이 짧아 3, 입 모양이 뭉개져 보이면 2 (D30 — 1차 기본 2) |
+| `RENDER_ENCODER` / `RENDER_CRF` | env 또는 `"libx264"`(`h264_nvenc` 선택) / env 또는 `23` | 고속 경로 인코더(libx264 veryfast · NVENC p4 vbr cq — NVENC는 미측정) / 품질(클수록 작고 거침, 폴백 재인코딩은 20) (D30) |
+| `SEGMENT_FIRST_MIN_CHARS` / `SEGMENT_FIRST_MAX_CHARS` / `SEGMENT_MIN_CHARS` / `SEGMENT_MAX_CHARS` | `12` / `24` / `12` / `40` | **`pipeline.py` 모듈 상수**(env 없음, 이하 같음) — 첫 조각 최소·최대, 둘째부터 최소·최대(최대는 끊을 자리가 없을 때만 넘음) (D30) |
+| `SEGMENT_AUDIO_S` / `SEGMENT_READY_RATIO` / `SEGMENT_FIRST_READY_RATIO` | `(1.0, 0.125)` / `1.22` / `1.28` | 분할 시간 모델(실제 `run_turn` 실측): 조각 음성 ≈ 1.0 + 0.125×글자수 초, 조각은 앞 조각 준비 뒤 음성 × 1.22에 준비(첫 조각은 LLM 답 뒤 × 1.28) (D30) |
+| `SEGMENT_FREE_GAP_S` / `SEGMENT_GAP_WEIGHT` / `SEGMENT_CUT_PENALTY` | `1.0` / `2.0` / `{sentence: 0, comma: 0.3, space: 0.6}` | 분할 비용: 1초 넘는 틈의 초² × 2, 끊는 자리 벌점(초) — 문장 중간은 피하는 틈이 약 2초 이상일 때만 끊긴다 (D30) |
+| `TTS_AHEAD` | `2` | 영상보다 앞서 만들어 둘 음성 조각 수(`tts-ahead` 큐) (D30) |
 | `IDLE_VIDEO_COUNT` / `IDLE_DURATION_SEC` / `NOISE_AMPLITUDE` | `2` / `3.0` / `0.002` | idle 1개 = 3초 정방향 + 역방향 ≈ 5.9초 (D25, 예전 3개) |
 | `MAX_SOURCE_SIDE` | `1024` | 저장 사진 긴 변·짝수 해상도 (D25) |
 | `REF_AUDIO_SR` / `REF_AUDIO_MAX_S` / `REF_AUDIO_MIN_VOICED_S` / `REF_AUDIO_TOP_DB` | `22050` / `30` / `3` / `35` | 참조 음성 정규화 (D25) |
@@ -84,23 +93,47 @@
 | `MAX_CONTACTS_PER_GUEST` / `MAX_NAME_CHARS` | `20` / `30` | 연락처 상한 → 409, 이름 길이 → 400, 프론트 `maxLength` 동일 (D26) |
 
 ### 3.2 백엔드 모듈 (`pipeline.py` + 단계 모듈, LOG D23 분리)
+> LOG D30(응답 속도): ① `render.py` — SadTalker facerender 고속 경로. `avatar.animate_avatar`가 먼저 쓰고, 어떤 예외든 SadTalker 원래 경로로 폴백(`SOCALL_FAST_RENDER=0`이면 항상 원래 경로). ② `pipeline.run_turn`이 응답을 조각(`split_segments` — 실측 시간 모델 비용 최소화)으로 나눠 조각마다 음성 → 영상을 만들고 `on_segment(Segment)`로 먼저 내보낸다(다음 조각 음성은 `tts-ahead` 스레드가 선행). 통화 끊기(`POST /api/session/{sid}/end` → `Job.cancelled`)·세션 삭제면 남은 조각을 만들지 않는다. ③ `Job.segments` + WS `job_segment` + `/api/status`의 `segments`, 미디어 이름 `response_<job>_<nn>.(mp4|wav)`(§3.3·§3.4). LLM 스트리밍(`streamGenerateContent`)은 실측 이득 0.2~0.3s(< 1s 기준)라 **채택하지 않았다** — `llm.py`는 그대로다.
+> (진행중 — LOG D31) 변경 방침: `generate_idle_videos`가 음성 없이 계수를 직접 만들어(무음 mel 표정 + 정해 둔 깜빡임 + 주기 머리 움직임, 경계 정지) 한 개짜리 루프를 `render.py`로 그린다. `IDLE_VIDEO_COUNT` 1, 연락처 `idle_version`으로 예전 idle을 다음 통화 때 다시 만든다. 프론트 idle은 `<video loop>` 하나.
 | 모듈 | 책임 | torch import |
 |---|---|---|
 | `pipeline.py` | 한 턴 오케스트레이터 | 없음 |
 | `llm.py` | Gemini 클라이언트·키 풀 (§4) | 없음 |
 | `persona.py` | 대화 파싱·분석·통화 프롬프트 (§12) | 없음 |
 | `tts.py` | XTTS v2 | 첫 `get_tts_model()` 때 |
-| `avatar.py` | SadTalker·idle | 첫 사용 때 |
+| `avatar.py` | SadTalker·idle, 고속/원래 경로 선택·폴백 | 첫 사용 때 |
+| `render.py` | 고속 렌더 경로 — 소스 계산물·fp16·`frame_step`·GPU 붙여넣기·ffmpeg 파이프 (D30) | 함수 안(첫 호출 때) — 모델·SadTalker 함수는 avatar가 넘김 |
 | `media.py` | 입력 정규화(PIL·ffmpeg·numpy)·재인코딩·팰린드롬 | 없음 |
 | `compat.py` | `torch.load(weights_only=False)`·`torchaudio.load`→soundfile 패치, `apply()` 1회 | `apply()` 때 |
 ```python
 # pipeline.py
 HISTORY_TURNS = 10;  STAGE_LLM, STAGE_TTS, STAGE_VIDEO = "llm", "tts", "video"
+SEGMENT_FIRST_MIN_CHARS, SEGMENT_FIRST_MAX_CHARS, SEGMENT_MIN_CHARS, SEGMENT_MAX_CHARS = 12, 24, 12, 40   # (D30, §3.1)
+SEGMENT_AUDIO_S = (1.0, 0.125);  SEGMENT_READY_RATIO = 1.22;  SEGMENT_FIRST_READY_RATIO = 1.28
+SEGMENT_FREE_GAP_S = 1.0;  SEGMENT_GAP_WEIGHT = 2.0;  SEGMENT_CUT_PENALTY = {"sentence": 0.0, "comma": 0.3, "space": 0.6};  TTS_AHEAD = 2
 generate_response(persona_prompt, conversation_history) -> str   # history 마지막 = 이번 user 메시지, 최근 10개
-run_turn(*, persona_prompt, history, ref_audio, source_image, out_dir, turn_id, on_stage=None) -> TurnResult
-    # on_stage("llm", None) → generate_response → on_stage("tts", text) → synthesize_voice
-    # → on_stage("video", text) → animate_avatar.  산출물 response_<turn_id>.wav/.mp4
-TurnResult(response_text, audio_filename, video_filename)
+split_segments(text) -> list[str]   # (D30) 첫 말은 빨리, 말 없는 틈은 짧게, 조각 수는 적게 — 동적 계획법(결정적)
+    # _words_and_cuts: 공백으로 낱말을 나누고 낱말 앞 끊을 자리 종류 — sentence(앞 낱말이 .!?…。！？ 로 끝남·줄바꿈·
+    #   문장 끝 뒤 기호만 낱말) · comma(`,`·`，`·`、`) · space. 끝 글자는 닫는 따옴표·괄호(_CLOSERS "'”’)]}」』》〉】）)를 떼고 본다
+    #   (`좋아요!"`·`(그래요.)` 뒤도 문장 끝 — 재리뷰 LOW). 소리 낼 글자([0-9A-Za-z가-힣])가 없는 낱말 앞에선 끊지 않음(이웃에 붙음)
+    # 비용(초) = 1.28 × 음성(첫 조각) + Σ[1.22 × 1.0(조각 하나가 늦추는 끝 시각) + 벌점(끊는 자리)
+    #           + 2.0 × max(0, 예상 틈 + 벌점 − 1.0)²],  예상 틈 = max(0, 1.22 × 음성(이 조각) − 음성(앞 조각)),  음성 = 1.0 + 0.125 × 글자수
+    #   → 문장은 그렇게 해서 피하는 틈이 약 2초 이상일 때만 중간에서 끊긴다
+    # 만들 수 없는 조각: 문장 끝을 넘어 다음 문장 중간에서 끝남, 12자 미만(첫 조각은 다음 문장을 붙이면 24자를 넘을 때만 예외,
+    #   응답 전체가 짧으면 한 조각). 상한(첫 24·이후 40자)은 넘는 글자마다 100 — 끊을 자리가 없을 때만 넘음
+    # 조각을 공백으로 이으면 원문과 같은 말(공백·줄바꿈만 정리), 소리 낼 글자가 없는 조각은 만들지 않음
+run_turn(*, persona_prompt, history, ref_audio, source_image, out_dir, turn_id,
+         on_stage=None, on_segment=None, should_stop=None) -> TurnResult
+    # should_stop() 이 이미 참이면(큐에서 기다리는 동안 끊김) LLM·TTS 없이 TurnResult("", [])
+    # on_stage("llm", None) → generate_response → split_segments(빈 결과면 [전문]) → on_stage("tts", 전문)
+    # 생산자 스레드 tts-ahead: 조각마다 (stop·should_stop 확인) synthesize_voice → response_<turn_id>_<nn>.wav → 큐(maxsize TTS_AHEAD)
+    #   Exception 은 큐로 넘김, BaseException(SystemExit 등)은 RuntimeError 로 감싸 넘김(작업이 processing 에 갇히지 않게)
+    # 소비자(GPU 워커): 조각을 꺼낼 때마다 should_stop() 확인 → 첫 조각 직전 on_stage("video", 전문) → animate_avatar
+    #   → response_<turn_id>_<nn>.mp4 → on_segment(Segment).  끝나면 stop + 생산자 join(TTS 모델을 다음 턴과 겹쳐 쓰지 않게)
+    #   즉 LLM 전·조각 음성마다·조각 영상마다 확인한다 — 이미 시작한 TTS·영상 하나는 끝까지 간다
+    # 실패: 첫 조각 전이면 예외 그대로, 뒤면 logger.error(조각 수·예외 이름) 후 내보낸 조각까지로 반환
+Segment(index, text, audio_filename, video_filename)
+TurnResult(response_text, segments: list[Segment])   # response_text = 실제로 내보낸 말(일부만 나갔으면 그 조각들을 이은 것)
 # tts.py
 get_tts_model() -> TTS | None        # compat.apply() 후 지연 import, cuda 우선 싱글턴
 get_speaker_latents(path)            # LRU(8), 키 (abspath, mtime), gpt_cond_len=30
@@ -112,10 +145,16 @@ synthesize_voice(text, speaker_wav, out) -> str   # 정규화 → temperature 0.
 class TTSError                       # 모델·화자 임베딩 준비 실패 (예전엔 None 반환 후 진행 → SadTalker 엉뚱한 오류)
 # avatar.py
 get_sadtalker_models() -> dict | None   # SadTalker 모듈 지연 import, size 256
-animate_avatar(source_image, driven_audio, output_path=None) -> str  # still, pose_style 0, batch SADTALKER_BATCH_SIZE,
-    # enhancer SADTALKER_ENHANCER. 소스 3DMM LRU(8, 키 (경로, mtime), 파일은 세션 폴더 _3dmm/ — 지워졌으면 재계산)
-    # → media.transcode_to_h264(짝수 scale·libx264 crf 20·yuv420p·+faststart), 실패 시 원본 이동
-generate_idle_videos(source_image, out_dir, count, on_video=None) -> list[str]   # 노이즈 wav(seed=i*42) → idle_i_fwd.mp4
+animate_avatar(source_image, driven_audio, output_path=None, frame_step=RENDER_FRAME_STEP) -> str
+    # 소스 3DMM LRU(8, 키 (경로, mtime), 파일은 세션 폴더 _3dmm/ — 지워졌으면 재계산) — 두 경로 공통
+    # FAST_RENDER(D30): _render_source(소스 계산물 RenderSource LRU 8, 3DMM 캐시와 같은 키) → render.audio_to_coeff
+    #   → render.render_video(frame_step) → output_path.  어떤 예외든 logger.exception 후 아래 원래 경로로 폴백
+    #   (SadTalker keypoint_transformation import 는 따로 — 실패하면 경고 후 None, 그때는 고속 경로를 시도하지 않고
+    #    원래 경로만 쓴다: `if FAST_RENDER and st.get("keypoint_transformation") is not None`)
+    # 원래(폴백) 경로: get_data → audio_to_coeff.generate(.mat) → AnimateFromCoeff.generate(still, pose_style 0,
+    #   batch SADTALKER_BATCH_SIZE, enhancer SADTALKER_ENHANCER, full 붙여넣기 = 프레임마다 CPU cv2.seamlessClone)
+    #   → media.transcode_to_h264(짝수 scale·libx264 crf 20·yuv420p·+faststart), 실패 시 원본 이동
+generate_idle_videos(source_image, out_dir, count, on_video=None) -> list[str]   # 노이즈 wav(seed=i*42) → animate_avatar(D30부터 고속 경로) → idle_i_fwd.mp4
     # → media.make_palindrome_loop → idle_i.mp4 (실패 시 정방향만)
 # media.py (LOG D25)
 prepare_source_image(data, dst) -> (w, h)        # EXIF transpose·RGB(투명 → 흰 배경)·긴 변 ≤1024·짝수, JPEG 95
@@ -126,13 +165,68 @@ voiced_intervals(y, top_db) / normalize_peak(y)  # numpy 제곱 누적합 RMS(�
 make_palindrome_loop(src, dst) -> bool           # split → reverse·trim(첫 프레임) → concat, 무음
 class MediaInputError(ValueError)                # 사용자 문구 → /api/session 400
 class AvatarError;  class FaceNotFoundError(AvatarError)            # 얼굴 미검출 = 사용자 조치 필요
+# render.py (LOG D30) — SadTalker facerender 고속 경로. torch·SadTalker 는 함수 안에서만(models·st 는 avatar 가 넘김), GPU 워커 1스레드
+FPS = 25;  SEMANTIC_RADIUS = 13 (계수 창 27칸);  FACE_SIZE = 256;  FEATHER_RATIO = 0.10;  DELTA_DOWNSCALE = 16
+RenderSource(coeff, kp_canonical, kp_source, feature_3d, frame, rect, patch_size, inner, base, alpha, delta)   # 사진당 불변, 텐서는 GPU
+build_source(models, st, pic_path, first_coeff_path, crop_pic_path, crop_info) -> RenderSource   # 사진당 1회, fp32
+    # kp_extractor·mapping → kp_canonical·kp_source,  생성기 first → down_blocks → second → resblocks_3d → feature_3d
+    # (원래 생성기는 이 소스 인코딩을 프레임마다 다시 한다)  붙일 자리 base·페더 alpha,
+    # delta = (원본 − 소스 계수로 그린 무표정 얼굴)을 1/16로 줄였다 늘린 저주파 — 흰 배경이 회색으로 나와 상자 경계가 비치는 것을 맞춤
+paste_rect(crop_info, w, h) -> (rect, patch_size, inner)   # full 전처리 paste_pic 과 같은 자리, 사진 밖은 안쪽만. 자리 없음·8px 미만 → RenderError
+feather_mask(h, w, ratio=FEATHER_RATIO) -> (h, w) float32   # 가운데 1, 가장자리 ratio 폭 smoothstep (seamlessClone 대체)
+audio_to_coeff(models, st, source, first_coeff_path, audio_path) -> (T, C)   # audio2exp 만(표정 64칸), 자세는 소스 그대로 — audio2pose·.mat 없음
+render_video(models, st, source, coeff, audio_path, out_path, batch_size=RENDER_BATCH_SIZE, fp16=RENDER_FP16, frame_step=1) -> 프레임 수
+    # frame_step 간격 프레임만 배치로 생성(fp16 autocast) → 조각 크기로 늘림 + delta → base + alpha·(patch − base)  (모두 GPU)
+    # expand_frames 로 사이 프레임 lerp(출력 25fps·프레임 수 그대로, 모자란 끝은 마지막 프레임) → 자리만 덮어쓴 원본 크기 RGB
+    # → ffmpeg stdin(rawvideo rgb24) 1회 인코딩: encoder_args(RENDER_ENCODER, RENDER_CRF) + AAC 96k + -shortest + faststart,
+    #   홀수 해상도면 짝수 scale.  ffmpeg 실패(파이프 끊김·rc≠0) → RenderError(stderr 꼬리 300자)
+    # ffmpeg stderr 는 파이프가 아니라 임시 파일(tempfile.TemporaryFile) — 아무도 읽지 않는 파이프가 차면(Windows 약 4KB)
+    #   ffmpeg 과 stdin 쓰기가 함께 멈춰 GPU 워커가 정지한다(리뷰 MEDIUM). 정상 종료 wait(120s)
+_open_encoder(out_path, w, h, audio_path, log) -> Popen   # stdin PIPE · stdout DEVNULL · stderr=log 파일
+_log_tail(log, limit=300) -> str               # stderr 파일 끝부분
+_reap(proc)                                    # 실패·예외 경로: kill → wait(최대 10s, 넘으면 경고 로그). stdin·임시 파일은 모든 경로에서 닫음
+expand_frames(prev, cur, step)                 # [lerp(prev, c0), c0, lerp(c0, c1), c1, …] — 배치 경계도 이어서
+encoder_args(encoder, crf) -> list[str]        # libx264 veryfast -crf | h264_nvenc -preset p4 -rc vbr -cq, 둘 다 yuv420p high
+class RenderError(Exception)                   # avatar 가 잡아 폴백
 ```
+
+실측(LOG D30 — RTX 2080 Ti 11GB · i7-7820X · `sample_photo.png` 412×530 · 고정 문장 음성 9.55s, 모델 웜):
+
+| 항목 | 원래 경로 | 고속 경로 |
+|---|---|---|
+| 영상 생성 | 37.6s, RTF 3.93 (`make_animation` 27.3 · `seamlessClone` 8.2 · 나머지 약 1) | **5.43s, RTF 0.57** (`frame_step` 3, 기본) — 아래 `frame_step` 표 |
+| 첫 문장 영상 | 10.6s (음성 2.57s, 응답 전체가 끝난 뒤에야 전달) | 2.2s (첫 문장 조각, `frame_step` 2 때 측정) |
+| 생성기 프레임당 | fp32 102.5ms | fp16 65ms (디코더 32 · mask conv3d 23 · hourglass 6) |
+| fp16 대 fp32 (`frame_step` 1, 같은 계수) | — | 얼굴 영역 43.7dB(최악 프레임 42.6dB), 전체 45.3dB, NaN·빈 프레임 없음 · 시간 24.85s → 15.95s · 최대 메모리 7.1 → 6.4GB |
+| GPU 최대 메모리 | — (미기록) | 영상만 4.8GB · 실제 `run_turn`(TTS + 영상) allocated 6.5GB / reserved 9.3GB (카드 11.26GB, OOM 없음) |
+| TTS | 6.26s, RTF 0.66 | 변경 없음 |
+| 연락처 준비(idle 2개 포함) | 25.7s | 4.5~5.6s (`frame_step` 3 · live 4·5·6차) / 6.3~7.1s (`frame_step` 2) |
+| live 메시지 전송 → 첫 조각 (WS 도착, live 5차 4턴 · 6차 2턴) | — (첫 소리는 턴 완료 뒤, D25 한 턴 43.9s) | 9.90 / 4.04 / 5.26 / 5.13s · 6.21 / 6.86s (9.90s 턴은 LLM만 5.15s — LLM 뒤 4.75s) |
+| live 메시지 전송 → 완료 (같은 6턴) | 43.9s (D25) | 18.02 / 12.33 / 13.76 / 16.08s · 15.23 / 16.49s |
+| 브라우저 첫 응답 영상 재생 시작 (Chrome, 3턴) | — | 7.75 / 6.43 / 6.31s (1차 `frame_step` 2 · 60자 묶기 8.37 / 7.78 / 9.60s) |
+| 브라우저 조각 사이 말 없는 틈 (조각 넘김 9번) | — | 평균 1.70s · 최대 6.89s · 2초 초과 3건(모두 문장 끝), 문장 중간은 0.72s 이하 (1차: 4번 중 3번 5.07~6.68s, 문장 중간) |
+
+| `RENDER_FRAME_STEP` (9.55s 음성) | 영상 생성 | RTF | 입 주변 PSNR (step 1 대비 평균 / 사이 프레임 / 최악 프레임) |
+|---|---|---|---|
+| 1 | 15.69s | 1.64 | — (기준) |
+| 2 | 7.98s | 0.84 | 41.4 / 40.4 / 34.6dB |
+| **3 (기본)** | **5.43s** | **0.57** | 39.5 / 38.5 / 31.6dB |
+| 4 | 4.12s | 0.43 | 38.2 / 37.4 / 30.0dB |
+
+- 참고로 원본 영상의 인접 프레임 차이가 39.0dB다. 2를 기본으로 썼을 때(1차) 브라우저에서 첫 조각 뒤 5.1~6.7초 틈이 났다 — 조각 하나를 만드는 데 재생 시간의 1.55~1.6배(음성 0.66 + 영상 0.85, 같은 GPU라 합산)가 걸렸다.
+- 실제 `run_turn` 시간 모델(LLM만 고정 문장, 3회 × 4조각 — `split_segments`의 근거): 조각 준비 간격 = 그 조각 음성 × 1.21~1.29(평균 1.22, 턴 첫 조각 1.28), 음성 ≈ 1.0 + 0.125 × 글자수 초(7자 2.15~2.61s, 19자 3.24~3.45s, 26자 4.26~5.00s, 32자 4.35~4.79s). 조각을 하나 더 나누면 음성 약 1초·완료 약 1.2초가 늘고, 7자 조각은 음성 안에 0.7초 무음이 생긴다(XTTS는 아주 짧은 입력에 불안정).
+- 분할 규칙 모델 예측(무작위 응답 2,000개, 40~130자): 2초 넘는 틈이 있는 응답 87.9%(구 60자 묶기) → 9.2%, LLM 뒤 첫 말 3.40s → 3.62s, 응답당 조각 3.36 → 4.30개, 문장을 걸친 조각 0.
+- 브라우저 재검증(최종 규칙, 감시 12초 빌드)에서 큰 틈은 음성이 글자 수 예측보다 훨씬 길게 나온 조각에서 났다(23자 → 6.04s(예측 3.9s), 12자 → 4.48s(예측 2.5s) — XTTS 말 빠르기·쉼이 조각마다 다름). 도착 간격 ÷ 영상 길이 1.27~1.64(16구간; 서버 단독 1.21~1.29 — 같은 PC의 브라우저 탓일 수 있으나 미확인). **생산이 재생보다 느린 한 조각 사이 틈은 남는다**(알려진 한계 — 쓰지 않은 지렛대: `frame_step` 4, TTS 반정밀도, 더 짧은 응답).
+- 채택하지 않은 가속(실측): `cudnn.benchmark`·spectral norm 제거(이득 0), `channels_last`(78ms — 더 느림), `channels_last_3d`(vendored 코드 `.view` 오류), 배치 16 fp32(VRAM 초과로 멈춤), NVENC(측정 못 함), TTS fp16 등 음질 변경(귀로 검증 불가), LLM 스트리밍(이득 0.2~0.3s).
+- 미기록: 고속 경로 대 SadTalker 원래 생성기 시각 동일성. `frame_step` 3 화질을 눈으로(실제 생성 8.3fps — 120ms보다 짧은 입술 닫힘을 놓칠 수 있음, 재리뷰에서 수용). TTS 선행 스레드가 첫 조각을 늦추는지(따로 재지 않음).
 
 ### 3.3 `backend/session_manager.py`
 
 ```python
 Job(job_id=uuid4.hex[:8], status="pending"→"processing"→"done"|"error", stage=None|"llm"|"tts"|"video",
-    response_text, video_filename, audio_filename, error, history_refs)   # .active = pending|processing
+    response_text, segments=[{index, text, audio_filename, video_filename}], error, cancelled=False, history_refs)   # .active = pending|processing
+    # segments: 준비되는 대로 늘어난다(D30 — 예전 video_filename·audio_filename 하나씩을 대체)
+    # cancelled: 통화를 끊음(end_call) — 남은 조각을 만들지 않는다. SessionManager._lock 안에서 읽고 쓴다(D30)
 Session(session_id=uuid4.hex[:12], session_dir, persona, source_image, ref_audio,   # 사진·목소리·idle 은 연락처 폴더 경로
         guest_id, contact_id, contact_name, idle_videos, conversation_history=[{role, content}], jobs,
         state="preparing"|"ready"|"error", persona_done, persona_analyzed, idle_done, idle_total, error,
@@ -144,12 +238,15 @@ SessionManager.create_contact(...) / start_call(gid, cid) / delete_contact / del
 SessionManager.warmup()   # GPU 큐에 TTS·SadTalker 로딩 제출 (lifespan, WARMUP_ON_START) _prepare_persona(I/O 풀)·_prepare_idle(GPU 큐) 병렬 제출
 SessionManager.get_session(sid, touch=True, owner=None)   # 조회 = 활동, last_active 갱신(락 안). owner 가 다르면 None(갱신도 안 함, D26)
 SessionManager.submit_message(sid, text)      # state != ready → SessionNotReady. history에 user 추가 → GPU 큐에 run_turn
-SessionManager.set_job_listener(fn(sid, job))         # 단계 진입·완료·오류 — GPU 워커 스레드에서 호출
+SessionManager.end_call(sid) -> bool      # (D30) 그 세션의 진행·대기 중(active) 작업에 cancelled=True — 여러 번 불러도 같음. 세션·파일은 지우지 않음
+                                          # (만료 정리가 치운다), last_active 갱신 안 함. 없는 세션이면 False
+SessionManager.set_job_listener(fn(sid, job, segment))   # 단계 진입·완료·오류는 segment=None, 조각 준비는 그 조각 dict (D30) — GPU 워커 스레드에서 호출
 SessionManager.set_session_listener(fn(sid, session)) # 분석 완료·idle k/N·ready·error — 워커 스레드에서 호출
 SessionManager.cleanup_expired(ttl=SESSION_TTL_S)   # now - last_active > ttl, 준비 중·활성 작업 세션은 건너뜀
 ```
 - 상태 전이(LOG D24 → D26 연락처로 이동): 연락처가 `persona_done` 이고 idle 파일이 다 있고 `idle_done >= idle_total`이면 `ready`. idle 생성 실패(`AvatarError` — 얼굴 미검출·SadTalker 불가)는 그 문구로, 그 밖의 예외는 고정 문구 + `logger.exception`으로 `error`. 준비 중 연락처에 건 세션은 연락처 진행을 그대로 비춘다(`_mirror_locked`). 실패 세션은 만료 정리 때 지우고, 실패 연락처는 다시 걸면 다시 준비한다. 분석 실패는 정적 페르소나를 유지할 뿐 상태를 막지 않는다(FR-35).
-- 응답 텍스트는 `on_stage("tts")` 시점에 history에 넣는다. 작업이 어느 단계에서든 실패하면 그 작업이 넣은 dict(`job.history_refs`)만 **identity로** 지운다 — 큐에 줄 선 다른 턴의 메시지는 남는다(LOG D24, 예전엔 실패해도 남겨 두었다).
+- 응답 텍스트(전문)는 `on_stage("tts")` 시점에 history에 넣는다. 작업이 실패하면 그 작업이 넣은 dict(`job.history_refs`)만 **identity로** 지운다 — 큐에 줄 선 다른 턴의 메시지는 남는다(LOG D24, 예전엔 실패해도 남겨 두었다).
+- 조각(LOG D30): `_run_pipeline`이 `run_turn`에 `on_segment`·`should_stop`을 넘긴다. `on_segment`는 `job.segments`에 `{index, text, audio_filename, video_filename}`을 붙이고 `last_active`를 갱신한 뒤 리스너를 부른다(→ WS `job_segment`). `should_stop`은 (락 안에서) **`job.cancelled`(통화 끊기 `end_call`)이거나 세션이 더는 `_sessions`에 등록된 그 객체가 아니면**(연락처·게스트 삭제 `_drop_sessions`) 참 — `run_turn`이 LLM 전·조각 음성마다·조각 영상마다 본다. 큐에서 기다리다 끊긴 턴은 LLM을 부르지 않고 조각 0개 → error + 롤백, 첫 조각 전에 끊기면 같은 경로(일반 오류 — `logger.exception` 트레이스백이 남는다, 알려진 한계), 첫 조각 뒤에 끊기면 그때 만들던 조각까지 done. 결과 조각이 0개면 `RuntimeError` → 고정 문구 `error` + 롤백. 첫 조각 뒤 실패는 실패가 아니라 부분 완료 — `run_turn`이 돌려준 내보낸 말로 history의 같은 assistant dict 내용을 바꾸고(identity 유지) `done`.
 - `job.error`: `LLMError`·`TTSError`·`AvatarError`는 메시지 그대로, 그 밖의 예외는 고정 문구 + 서버 로그(`logger.exception`).
 
 ### 3.4 `backend/server.py` — HTTP/WS 계약
@@ -159,16 +256,17 @@ SessionManager.cleanup_expired(ttl=SESSION_TTL_S)   # now - last_active > ttl, �
 |---|---|---|
 | (D26에서 폐지) `POST /api/session` | — | 1회성 업로드 통화 → `POST /api/contacts` + `POST /api/contacts/{cid}/call`(§13.3) |
 | `GET /api/session/{sid}` | — | `state_payload()` — `{state, persona_done, persona_analyzed, idle_done, idle_total, contact_name, error?}` (404 "통화가 끝났거나 찾을 수 없어요.") |
+| `POST /api/session/{sid}/end` | 본문 없음 (게스트 쿠키) | 통화 끊기(D30) — `manager.end_call`로 진행·대기 중 응답 턴의 남은 조각을 만들지 않는다. 200 `{"ok": true}`(두 번 불러도·진행 중인 것이 없어도), 모르는·남의 세션·쿠키 없음 404 "통화가 끝났거나 찾을 수 없어요.". 세션·파일은 유지(만료 정리), touch 안 함. `_SameOriginWrites` 대상(교차 사이트 403). 프론트는 끊기·홈 버튼·화면 떠남에서 `keepalive`로 한 번 보낸다 |
 | `GET /api/idle/{sid}` | — | `{idle_videos: ["/media/<sid>/idle_0.mp4", …]}` |
 | `POST /api/message` | JSON `{session_id, text}` (text ≤ 500자) | `{job_id}` (400 형식·빈 값·길이, 404 세션 없음, 409 준비 중·준비 실패 — 문구 구분) |
-| `GET /api/status/{sid}/{job}` | — | `{status, stage?, response_text?}` 진행 중 / done `video_url, audio_url, response_text` / error `error` |
+| `GET /api/status/{sid}/{job}` | — | 진행 중 `{status, stage, segments, response_text?}`(segments = 지금까지 준비된 조각) / done `{status, segments, response_text}`(전달된 조각 전부, `response_text` = 실제로 전달된 말) / error `{status, error}`. 조각 = `{index, video_url: "/media/<sid>/response_<job>_<nn>.mp4", audio_url: "…_<nn>.wav", text}` (D30 — 최상위 `video_url`·`audio_url` 없음) |
 | `GET /api/history/{sid}` | — | `{messages: [{role, content}]}` |
-| `GET /media/{sid}/{file}` | sid `[0-9a-f]{12}`, file `idle_\d{1,2}.mp4 \| response_[0-9a-f]{8}.(mp4\|wav) \| source.jpg` (fullmatch) | mp4 / wav / jpg — `manager.media_path(session, file)`: idle·source는 연락처 폴더, response는 세션 폴더(D26). 그 밖(원본 `ref_audio.wav`·idle 무음 wav 포함)·없음·남의 세션 404 |
-| `WS /ws/{sid}` | 클라이언트 `ping`(30s) — 받을 때마다 세션 touch. 없는 세션·형식 위반은 accept 후 **close 4404**(클라이언트 재연결 중지), 만료 때도 4404로 닫는다 | `{type:"session_state", …state_payload}` · `{type:"job_stage", job_id, stage, response_text?}`(tts부터 텍스트) · `{type:"job_complete", job_id, status, video_url?, audio_url?, response_text?, error?}` |
+| `GET /media/{sid}/{file}` | sid `[0-9a-f]{12}`, file `idle_\d{1,2}.mp4 \| response_[0-9a-f]{8}_\d{2}.(mp4\|wav) \| source.jpg` (fullmatch — 조각 번호 없는 옛 `response_<8hex>.mp4`는 404, D30) | mp4 / wav / jpg — `manager.media_path(session, file)`: idle·source는 연락처 폴더, response는 세션 폴더(D26). 그 밖(원본 `ref_audio.wav`·idle 무음 wav 포함)·없음·남의 세션 404 |
+| `WS /ws/{sid}` | 클라이언트 `ping`(30s) — 받을 때마다 세션 touch. 없는 세션·형식 위반은 accept 후 **close 4404**(클라이언트 재연결 중지), 만료 때도 4404로 닫는다 | `{type:"session_state", …state_payload}` · `{type:"job_stage", job_id, stage, response_text?}`(tts부터 전문, 첫 조각 전까지) · `{type:"job_segment", job_id, index, video_url, audio_url, text}`(조각이 준비될 때마다, index 0,1,2… — D30) · `{type:"job_complete", job_id, status, segments?, response_text?, error?}`(done이면 전달된 조각 전부 — "더 올 조각 없음") |
 | `GET /{path}` | — | dist 실제 파일 또는 `index.html`, 미빌드 시 503 |
 - 오류 본문은 항상 `{error: "<사용자용 문구>"}`(프론트 `jsonOrThrow`가 그대로 토스트).
 - `POST /api/contacts`(D26 전 `/api/session`): 업로드를 1MB씩 읽어 상한 초과 시 중단한다. 순수 ASGI 미들웨어 `_UploadBodyLimit`가 `Content-Length > 사진+목소리+2MB`면 본문을 읽기 전에 413, Content-Length가 없으면(청크 전송) 받는 바이트를 세다가 넘는 순간 읽기를 끊고 앱 응답을 버린 뒤 413(LOG D24). 파일 저장은 `run_in_threadpool`, 준비는 매니저 백그라운드 — 이벤트 루프를 막지 않는다.
-- 푸시: lifespan이 루프를 잡고 `set_job_listener(_on_job_update)`(단계 → `job_stage`, 끝 → `job_complete`)·`set_session_listener(_on_session_update)`(→ `session_state`). 워커 스레드가 메시지를 스냅샷으로 만들어 `run_coroutine_threadsafe`로 넘기고(루프가 닫혔으면 코루틴을 닫고 버림), `_broadcast`는 세션별 `asyncio.Lock`으로 보내는 순서를 지킨다. lifespan이 `SESSION_CLEANUP_INTERVAL_S`마다 `cleanup_expired`·`cleanup_guests`를 스레드에서 돌리고 만료 세션의 소켓을 4404로 닫는다. 연락처·게스트 삭제도 그 세션들의 소켓을 4404로 닫는다(`_close_sockets`, D26).
+- 푸시: lifespan이 루프를 잡고 `set_job_listener(_on_job_update)`(`_on_job_update(sid, job, segment)` — 조각 → `job_segment`, 끝 → `job_complete`, 단계 → `job_stage`, D30)·`set_session_listener(_on_session_update)`(→ `session_state`). 워커 스레드가 메시지를 스냅샷으로 만들어 `run_coroutine_threadsafe`로 넘기고(루프가 닫혔으면 코루틴을 닫고 버림), `_broadcast`는 세션별 `asyncio.Lock`으로 보내는 순서를 지킨다. lifespan이 `SESSION_CLEANUP_INTERVAL_S`마다 `cleanup_expired`·`cleanup_guests`를 스레드에서 돌리고 만료 세션의 소켓을 4404로 닫는다. 연락처·게스트 삭제도 그 세션들의 소켓을 4404로 닫는다(`_close_sockets`, D26).
 - 로그: `logging.basicConfig(INFO)` — 앱 로거(`session_manager`·`llm`)의 INFO가 보인다.
 
 ## 4. LLM — Gemini 단일 + 서버 키 풀 로테이션 (`backend/llm.py`, LOG D22)
@@ -213,7 +311,7 @@ frontend/src/
 - 준비 진행: 홈·프로필은 준비 중 연락처가 있으면 3초 폴링, 통화 화면은 §5.4.
 
 ### 5.2 `lib/api.ts`
-게스트·연락처 `getGuest`·`createGuest`·`deleteGuest`·`listContacts`·`getContact`·`createContact(FormData)`·`deleteContact`·`callContact(cid) -> {session_id, state}`·`contactPhotoUrl(cid)`(D26, 쿠키는 same-origin이라 fetch가 싣는다), `getSession(sid) -> SessionState`(`contact_name` 포함), `sendMessage(sid, text)`, `getStatus(sid, job)`(`stage` 포함), `getIdle(sid)`, `getHistory(sid)` — 오류 응답의 `{error}`를 `ApiError(message, status)`로 던진다(404 → 만료 화면 판단, LOG D24). FormData Content-Type 수동 지정 금지. (D26에서 `createSession` 폐지) `lib/ws.ts`의 `connect(sid, onMessage(ServerMessage), onNotFound?)`는 `session_state`·`job_stage`·`job_complete` 유니언을 넘기고, close 코드 4404면 재연결하지 않고 `onNotFound`를 부른다(→ 만료 화면). `useJobRunner` 폴링도 404면 작업을 실패로 끝낸다(서버 재시작 대비).
+게스트·연락처 `getGuest`·`createGuest`·`deleteGuest`·`listContacts`·`getContact`·`createContact(FormData)`·`deleteContact`·`callContact(cid) -> {session_id, state}`·`contactPhotoUrl(cid)`(D26, 쿠키는 same-origin이라 fetch가 싣는다), `getSession(sid) -> SessionState`(`contact_name` 포함), `endCall(sid)`(D30 — `POST /api/session/{sid}/end`를 `fetch keepalive`로 보내고 결과·오류는 무시, 반환 없음), `sendMessage(sid, text)`, `getStatus(sid, job)`(`stage`·`segments: JobSegment[]` 포함 — `JobSegment {index, video_url, audio_url, text}`, D30), `getIdle(sid)`, `getHistory(sid)` — 오류 응답의 `{error}`를 `ApiError(message, status)`로 던진다(404 → 만료 화면 판단, LOG D24). FormData Content-Type 수동 지정 금지. (D26에서 `createSession` 폐지) `lib/ws.ts`의 `connect(sid, onMessage(ServerMessage), onNotFound?)`는 `session_state`·`job_stage`·`job_segment`(D30)·`job_complete` 유니언을 넘기고, close 코드 4404면 재연결하지 않고 `onNotFound`를 부른다(→ 만료 화면). `useJobRunner` 폴링도 404면 작업을 실패로 끝낸다(서버 재시작 대비).
 
 ### 5.2b (D22에서 폐지) `lib/keyStore.ts`
 사용자 키 입력(BYOK)을 없애면서 `keyStore.ts`·`KeyInput.tsx`·`lib/config.ts`를 삭제했다.
@@ -228,21 +326,22 @@ frontend/src/
 
 ### 5.4 CallPage 상태머신 (LOG D23 분해, D24 준비·단계·재전송)
 - 준비: `useSessionPrep` phase `loading → preparing → ready | error | missing`. ready 전에는 `CallStatusScreen`("○○에게 전화 거는 중...", 사진은 세션 존재가 확인된 preparing·error에서만 요청, 펄스·"얼굴을 준비하고 있어요 (k/N)"·경과 초, 기다리는 동안 빨간 "끊기"(준비는 연락처에서 계속), 끝 상태면 "홈으로" — D26). 상태는 GET + 2s 폴링(WS가 붙기 전 전이를 놓치지 않게)과 WS `session_state`를 함께 받고, 끝난 phase는 덮어쓰지 않는다. 404 → missing("통화가 끝났어요").
-- 통화: `IDLE ⇄ WAITING(llm → tts → video 문구) → PLAYING → IDLE` (음성: `LISTENING → WAITING → PLAYING → LISTENING`). tts 단계에서 응답 말풍선을 먼저 띄우고, 실패하면 그 말풍선을 지우고 사용자 말풍선을 `failed`로 표시("↻ 다시 보내기" — 같은 말풍선으로 재전송), 상태 문구는 2.5초 뒤 음성 재청취가 덮는다. 통화 종료는 2단계(3초).
+- 통화: `IDLE ⇄ WAITING(llm → tts → video 문구) → PLAYING(첫 조각부터, "말하는 중...") → IDLE` (음성: `LISTENING → WAITING → PLAYING → LISTENING`). 응답 조각은 오는 대로 재생 큐에 들어가고, 완료(`onDone`)에서 말풍선을 실제 전달된 말로 맞춘 뒤 큐를 봉한다 — 큐가 다 끝나면(`onResponseEnded`) IDLE(LOG D30). tts 단계에서 응답 말풍선을 먼저 띄우고, 실패하면 그 말풍선을 지우고 사용자 말풍선을 `failed`로 표시("↻ 다시 보내기" — 같은 말풍선으로 재전송), 상태 문구는 2.5초 뒤 음성 재청취가 덮는다. 통화 종료는 2단계(3초).
 - 화면(D28 — 영상통화형): 영상이 화면 전체(`absolute inset-0`, 검은 바탕 위 `max-w-lg`), 위 오버레이(이름·통화 시간·상태·자막 끄기/켜기 `localStorage socall.captions`) 바로 아래에 마지막 대화 자막 `CallCaptions`(입을 가리지 않게 위, 높이 560px 이하면 응답 1줄·내 말 줄 생략, 응답을 누르면 대화 기록), 아래 오버레이(종료 확인 띠 → 글자 모드에서만 `TextInputBar` → 버튼 줄 `CallControls`)를 겹친다. "글자"는 `flushSync`로 입력창을 그린 뒤 같은 클릭 안에서 `focus()`(iOS), 휴대폰은 보낸 뒤 `blur()`. 버튼 줄은 높이 500px 이하에서 48px·라벨 숨김. 토스트는 `--toast-bottom`(아래 오버레이 높이 + 8px)로 버튼 위에, `HistorySheet`는 네이티브 `<dialog>.showModal()`. 지난 대화는 `HistorySheet`(하단 시트 70%). `VideoStage`는 보이는 비율 min(화면비/영상비, 영상비/화면비)이 0.6 미만이면(`cover`로 40% 넘게 잘림) `contain`으로 바꾸고(ResizeObserver·`loadedmetadata`), 응답 대기 3-dot 전체 오버레이는 없앤다. viewport `interactive-widget=resizes-content`.
 - 화면(D26): 전체 높이(`h-dvh`, 전역 헤더 없음), 상단 바에 상대 이름(`contact_name`)·통화 시간(`clock`, ready 순간부터). 끝내면 `navigate('/')` + 토스트 "통화를 마쳤어요 · m분 s초"(연결된 통화만).
+- 통화 끊기 알림(D30 리뷰): `CallPage.hangUp(sid)`가 세션당 한 번(`endedSidRef`) `api.endCall`을 보낸다 — `goHome`(종료 2단계·발신/오류 화면의 끊기·홈)과 언마운트 정리(뒤로 가기·다른 경로). 언마운트는 `setTimeout(0)` 뒤 같은 세션으로 다시 마운트되지 않았을 때만 보낸다(StrictMode 개발 이중 마운트에서 끊지 않게). 탭 닫기(`pagehide`)에서는 보내지 않는다 — 새로고침에도 발생해 진행 중인 응답을 끊기 때문(결정).
 - `App.tsx`는 `<CallPage key={sessionId}/>`로 세션이 바뀌면 다시 마운트한다(이전 세션의 idle·대화가 섞이지 않게).
 - `CallPage`는 화면 상태(status·loading·sending·messages·input)와 조각 연결만 맡는다:
 
 | 조각 | 책임 |
 |---|---|
 | `hooks/useSessionSocket` | 세션 WS 1개 소유 — 메시지를 prep·jobs의 `handleMessage`로 분배 |
-| `components/VideoStage` (forwardRef) | 비디오 3개(idle-a/idle-b/response), idle blob objectURL 무작위 순환, opacity 300ms 크로스페이드. 핸들 `loadIdle(urls, signal)`(기존 blob 먼저 해제) · `playResponse(url, onReady)` · `endResponse()`, 응답 영상 오류 → `onResponseError`(멈춤 대신 idle 복귀) |
-| `hooks/useWebAudio` | 응답 음성 `decodeAudioData` 재생, AudioContext는 제스처 안 동기 unlock |
-| `hooks/useJobRunner` | `submit`→`POST /api/message`→WS `job_stage`(중복 단계 무시)·`job_complete`. `busy`는 전송부터 재생 종료 `finish()`까지(job_id 받기 전 구간 포함 — 이중 전송 창 제거). WS 미연결 1.5s 폴링, 연결 중에도 5s 안전 폴링(재연결 사이 유실 대비). job_id보다 먼저 온 완료 메시지는 보관 후 매칭(즉시 실패 경합) |
+| `components/VideoStage` (forwardRef) | 비디오 4개(idle-a/idle-b/resp-a/resp-b), idle blob objectURL 무작위 순환(응답 영상이 화면에 없을 때만 `ended` 스왑), idle ↔ 응답 opacity 300ms 크로스페이드. 핸들 `loadIdle(urls, signal)`(기존 blob 먼저 해제) · `enqueueResponse(url, onStart, gate)` · `sealResponse()` · `endResponse()`. **응답 조각 큐(D30)**: 조각 하나가 재생되는 동안 다음 조각을 마지막에 뜬 resp 버퍼의 반대쪽에 `preload="auto"`로 미리 로드하고, 앞 조각 `ended` 뒤 다음 조각이 `canplay`(readyState ≥ 3) + gate(음성 디코드)를 마치면 `play()` → `playing`에서 크로스페이드 없이 즉시 교체(`transition: none` — 같은 얼굴·자세라 이중 노출 방지) + `onStart`(소리 시작). 다음 조각이 아직이면(큐가 비었으면 바로, 큐에 있지만 재생 준비가 덜 됐으면 `IDLE_FALLBACK_MS` 250ms 뒤 — 끝난 조각의 마지막 프레임에 멈춰 있지 않게, 그 사이 `playing`이 오면 취소) idle로 돌아가 기다리고, 오면 idle에서 크로스페이드로 이어 간다. 재생이 기다리는 큐 머리 조각이 `HEAD_WATCHDOG_MS` 20초 안에 시작하지 못하면(`canplay`·`error`가 끝내 안 옴) 버리고 다음으로(`dropHead` — 영상을 멈추고 `src`를 비워 숨은 채 재생되지 않게, 소리는 `playing`에 묶여 있어 나지 않음, 리뷰 HIGH). 20초는 음성 로드 제한(`useWebAudio` 15초)보다 길어야 해서다 — 짧으면 음성만 늦은 조각을 통째로 버린다(재리뷰 LOW, 처음 12초). 버린 조각의 글은 자막(응답 전문)에 그대로 남는다. 재생 불가 조각(`error`·`play()` 거부)도 `dropHead`로 건너뛰고, 봉한 뒤 큐가 비면 한 조각이라도 틀었으면 `onResponseEnded`, 하나도 못 틀었으면 `onResponseError`(턴마다 한 번). 턴 토큰으로 늦은 gate·`play()` 콜백을 무시 |
+| `hooks/useWebAudio` | 응답 음성 `decodeAudioData` 재생, AudioContext는 제스처 안 동기 unlock. `loadAudio`는 지금 나는 소리를 멈추지 않고(앞 조각이 말하는 동안 다음 조각 선디코드), `playBuffer`는 이전 소리만 멈추고, 진행 중 디코드 무효화는 `stopAudio()`(턴 끝·통화 종료)만 한다(D30) |
+| `hooks/useJobRunner` | `submit`→`POST /api/message`→WS `job_stage`(중복 단계 무시, 첫 조각 뒤 무시)·`job_segment`·`job_complete`. `busy`는 전송부터 재생 종료 `finish()`까지(job_id 받기 전 구간 포함 — 이중 전송 창 제거). WS 미연결 1.5s 폴링, 연결 중에도 5s 안전 폴링(재연결 사이 유실 대비). **조각(D30)**: WS·폴링 `segments`·완료 `segments` 어디서 오든 index 순서대로 한 번씩 `onSegment` — WS `job_segment`는 바로 다음 차례만 받고, 그보다 큰 index가 오면(소켓이 끊겼다 붙어 중간 조각을 잃음) 건너뛰지 않고 즉시 `/api/status`를 한 번 조회해 순서대로 채운다(공백마다 한 번 — `gapCheckedRef`, 주기 폴링은 그대로, 실패하면 다음 주기·완료 목록이 채움, D30 리뷰), `onDone({responseText})`은 "더 올 조각 없음"(그 전에 못 넘긴 조각부터). 조각 없는 done은 실패("응답을 만들지 못했어요…"), 조각을 넘긴 뒤 온 error는 전달된 것까지로 끝. job_id보다 먼저 온 조각·완료 메시지는 job별 목록으로 보관 후 순서대로 처리(즉시 실패 경합) |
 | `hooks/useVoiceInput` | §11 반-이중 루프·B1~B5, `resume()`은 응답 종료·작업 오류 뒤 음성 모드면(음소거가 아니면) 다시 청취, `mute()`·`unmute()`(D29) |
 | `CallCaptions`(`lastExchange`) · `CallControls`(+`InsecureContextNotice`) · `HistorySheet`(+`ChatLog`) · `TextInputBar`(forwardRef, `maxLength=500`) | 표시 전용 (D28, `VoicePanel`·`ModeToggle` 삭제) |
-- 응답 영상 muted + Web Audio. 음성은 `useWebAudio.loadAudio`(15s 제한)로 디코드하는 동안 영상도 병렬로 로딩하고(`playResponse(url, onReady, gate)`), 둘 다 준비되면 `play()` → `playing` 이벤트에서 `playBuffer`로 시작한다(LOG D25 — 예전엔 `canplay` 뒤에야 fetch·디코드를 시작해 소리가 늦었다). 대기 중 `canplay`·`playing` 리스너는 턴이 끝나거나 실패하면 떼어 낸다. 콜백은 ref 미러(재연결·재생성 없음).
+- 응답 영상 muted + Web Audio. 조각마다 음성은 `useWebAudio.loadAudio`(15s 제한)로 디코드하는 동안 영상도 병렬로 로딩하고(`enqueueResponse(url, onStart, gate)` — gate = 디코드), 차례가 오고 둘 다 준비되면 `play()` → `playing` 이벤트에서 `playBuffer`로 시작한다(LOG D25 — 예전엔 `canplay` 뒤에야 fetch·디코드를 시작해 소리가 늦었다). 두 조각의 소리는 겹치지 않는다(`playBuffer`가 이전 소리를 멈춤). resp 버퍼의 `canplay`·`playing`·`ended`·`error` 리스너는 마운트 때 한 번 달고, 큐 머리 조각인지로 판단한다. `endResponse()`는 대기·재생 중 조각과 타이머(idle 대기·감시)를 모두 버리고 두 resp 버퍼를 멈춘다. 남은 한계: 재생 중인 조각 자체가 멈춰 `ended`가 오지 않으면 턴이 끝나지 않는다(D30 이전부터, 감시는 시작 전 조각만 본다). 콜백은 ref 미러(재연결·재생성 없음). (D30 전에는 응답 영상 1개를 작업 완료 뒤 `playResponse`로 한 번 틀었다.)
 
 ## 6. 배포 / 서버 / CORS
 - 프로덕션은 FastAPI가 `frontend/dist`를 서빙(CORS 없음), 개발은 Vite proxy.
@@ -273,7 +372,7 @@ python backend/server.py                        # repo 루트에서, :8000
 - 남용: 게스트 생성은 누구나 가능 → 연락처 20명·업로드 상한·30일 만료로 디스크 사용을 묶는다. 공개 배포 시 생성 속도 제한 필요(PRD R11).
 
 ## 10. 테스트 전략
-- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_media.py`(사진 정규화·무음 검출·참조 음성·m4a(색인 끝 포함)·겹침 병합·팰린드롬 16), `test_tts.py`(텍스트 정규화·후처리 4), `test_guest_store.py`(저장 왕복·ID 형식·디스크에 프롬프트/대화 없음·이름만 프롬프트·재시작 정규화·한도/정렬·남의 게스트 차단·삭제 후 늦은 저장 차단·지워진 게스트에 연락처 거부·rmtree 락 밖·고아 정리·만료 11), `test_server.py`(미디어 화이트리스트·게스트 API/쿠키·업로드 제한(청크 포함)·WS 4404(남의 세션 포함)·연락처 → 첫 통화 비춤 → 다시 걸기 즉시 ready(idle 1회)·대화 없는 연락처·한도/입력 오류·남의 게스트 404·실패 연락처 재준비·삭제 시 세션 정리·메시지 검증·`job_stage` 순서·실패 롤백·만료(소유·게스트 만료)·교차 사이트 쓰기 403·빈 owner·삭제 경합(걸기·업로드)·SadTalker 문구 비노출·파일 없는 성공 → error 34) — 합계 87(D26, 리뷰 반영 후). 서버 import가 torch를 끌어오지 않아 약 1초.
+- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_media.py`(사진 정규화·무음 검출·참조 음성·m4a(색인 끝 포함)·겹침 병합·팰린드롬 16), `test_tts.py`(텍스트 정규화·후처리 4), `test_guest_store.py`(저장 왕복·ID 형식·디스크에 프롬프트/대화 없음·이름만 프롬프트·재시작 정규화·한도/정렬·남의 게스트 차단·삭제 후 늦은 저장 차단·지워진 게스트에 연락처 거부·rmtree 락 밖·고아 정리·만료 11), `test_server.py`(미디어 화이트리스트·게스트 API/쿠키·업로드 제한(청크 포함)·WS 4404(남의 세션 포함)·연락처 → 첫 통화 비춤 → 다시 걸기 즉시 ready(idle 1회)·대화 없는 연락처·한도/입력 오류·남의 게스트 404·실패 연락처 재준비·삭제 시 세션 정리·메시지 검증·`job_stage` 순서·실패 롤백·만료(소유·게스트 만료)·교차 사이트 쓰기 403·빈 owner·삭제 경합(걸기·업로드)·SadTalker 문구 비노출·파일 없는 성공 → error · 조각 계약 — 미디어 이름 `_<nn>`·옛 이름 404, `job_stage`×3 → `job_segment`×2 → `job_complete`, 진행 중 `/api/status` 조각, 부분 결과 history 교체, 조각 0개 실패·롤백, 리스너 셋째 인자 · 통화 끊기 `EndCallTests` — 소유자만·404·두 번 200·세션 유지, 첫 영상 중 끊기 → done·조각 1개, 첫 조각 전 끊기 → error·롤백, 대기 중 턴 취소 → LLM 생략, TTS 스레드 SystemExit → error 5 — 42), `test_pipeline.py`(`split_segments` — 이으면 원문·모든 조각에 말할 글자·최소/최대 길이·문장 끝을 넘지 않음·결정적·잘게 쪼개지 않음·예측 틈 2초 미만·짧은 응답 한 조각·짧은 첫 문장·줄바꿈·쉼표 우선·꼬리 묶기·이모지/기호·닫는 따옴표/괄호 앞 문장 끝·전각 부호 25, `run_turn` — 조각 파일명·단계 순서·첫/둘째 조각 TTS·영상 실패·`should_stop`(시작 전·첫 음성 대기 중·첫 조각 뒤·다 보낸 뒤)·생산자 join·선행 상한·SystemExit 감싸기·막힌 생산자 정리 17 — 42), `test_render.py`(`feather_mask` 5 · `paste_rect` 6 · `expand_frames` 7 · `encoder_args` 2 · `render_video`를 실제 ffmpeg·가짜 생성기로 — step별 프레임 수·크기, 1프레임, 자리만 칠함, 오디오 스트림 유무, 빈 계수, 쓸 수 없는 경로·없는 인코더 → `RenderError` + 프로세스 남지 않음 8 · 인코더 프로세스 — stderr 파일·꼬리, kill 뒤 wait·모두 닫힘 2 — 30), `test_avatar.py`(고속 경로 성공·`frame_step` 전달·`RenderError`/아무 예외 폴백·`FAST_RENDER` 끔·`FaceNotFoundError` 전파·둘 다 실패 → `AvatarError`·keypoint import 실패면 고속 경로 생략 8 — `render_video`·SadTalker 는 목) — 합계 175(D30). `test_render.py`는 torch(CPU)를 import하고, 그 안의 `render_video` 테스트는 ffmpeg(`media.get_ffmpeg_exe`)이 없으면 건너뛴다. 서버 import가 torch를 끌어오지 않아 약 1초.
 - 정적 게이트: `npm run build`, `python -m py_compile backend/*.py`. 변경마다 적대적 리뷰.
 - live(GPU·브라우저 필요)는 `RUNBOOK.md` — 5a LLM 경로, 5b 모바일 재생, 5c 딥링크·WS, 6 음성, 6g 트리아지.
 

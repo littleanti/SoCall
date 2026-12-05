@@ -92,6 +92,17 @@ SADTALKER_BATCH_SIZE = int(os.getenv("SADTALKER_BATCH_SIZE", "2"))   # facerende
 SADTALKER_ENHANCER = os.getenv("SADTALKER_ENHANCER") or None   # None | "gfpgan" — 화질↑·시간↑ (LOG D25)
 WARMUP_ON_START = os.getenv("SOCALL_WARMUP", "1") != "0"   # 서버 시작 시 TTS·SadTalker 미리 로딩 (LOG D25)
 
+# === 고속 렌더 경로 (TRD §3.2, LOG D30) — 화질보다 속도 ===
+FAST_RENDER = os.getenv("SOCALL_FAST_RENDER", "1") != "0"     # 0 이면 기존 SadTalker 경로(seamlessClone·3회 인코딩)
+RENDER_BATCH_SIZE = int(os.getenv("RENDER_BATCH_SIZE", "8"))  # 한 번에 만드는 프레임 수
+RENDER_FP16 = os.getenv("RENDER_FP16", "1") != "0"            # 생성기 fp16 autocast
+# 응답·idle 영상(둘 다 animate_avatar 를 거친다): N프레임마다 하나만 만들고 사이는 섞어 채운다(1 = 전부 생성). 실측(9.55초 음성, step 1 대비 입 주변 PSNR):
+# 1 → RTF 1.64 / 2 → 0.84, 41.4dB / 3 → 0.57, 39.5dB / 4 → 0.43, 38.2dB. 음성(RTF 0.66)과 합쳐 재생 속도에 가까워야
+# 조각 사이 틈이 짧아지므로 3 을 쓴다(화질보다 속도). 입 모양이 뭉개져 보이면 2 로 낮춘다.
+RENDER_FRAME_STEP = max(1, int(os.getenv("RENDER_FRAME_STEP", "3")))
+RENDER_ENCODER = os.getenv("RENDER_ENCODER", "libx264")       # libx264 | h264_nvenc
+RENDER_CRF = int(os.getenv("RENDER_CRF", "23"))               # 클수록 작고 거칠다(예전 재인코딩은 20)
+
 # === Idle 영상 설정 ===
 IDLE_VIDEO_COUNT = 2   # 팰린드롬 루프(정방향+역방향)라 2개면 충분 — 준비 시간 단축 (LOG D25)
 IDLE_DURATION_SEC = 3.0
