@@ -78,7 +78,19 @@ export default function CallPage() {
       const turn = turnRef.current;
       if (turn && turn.replyId === null && responseText) turn.replyId = appendMessage('assistant', responseText);
       turnRef.current = null;
-      stageRef.current?.playResponse(videoUrl, () => void audio.playAudioFromUrl(audioUrl));
+      // 음성을 먼저 디코드해 두고 영상이 흐르기 시작하면(playing) 바로 소리를 낸다(LOG D25 A/V 싱크).
+      // 영상 로딩은 그동안 병렬로 진행된다(gate 는 재생 시작만 늦춘다).
+      let buffer: AudioBuffer | null = null;
+      const gate = audio.loadAudio(audioUrl).then((b) => {
+        buffer = b;
+      });
+      stageRef.current?.playResponse(
+        videoUrl,
+        () => {
+          if (buffer) audio.playBuffer(buffer);
+        },
+        gate,
+      );
     },
     onError: (errText, httpStatus) => {
       setLoading(false);

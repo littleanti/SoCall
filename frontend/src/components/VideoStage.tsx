@@ -13,7 +13,8 @@ export interface VideoStageHandle {
   /** idle 영상들을 blob 으로 받아 재생을 시작한다(이전 idle 은 버림). signal 이 abort 되면 조용히 멈춘다. 실패 시 throw. */
   loadIdle: (urls: string[], signal: AbortSignal) => Promise<void>;
   /** idle 을 숨기고 응답 영상을 띄운다. 재생 가능해지면 영상을 틀고 onReady(소리 시작)를 부른다. */
-  playResponse: (videoUrl: string, onReady: () => void) => void;
+  /** gate: 이 Promise 가 끝난 뒤에 재생을 시작한다(음성 디코드 대기 — 영상 로딩은 그동안 병렬로). */
+  playResponse: (videoUrl: string, onReady: () => void, gate?: Promise<unknown>) => void;
   /** 응답 영상을 숨기고 idle 로 돌아간다. */
   endResponse: () => void;
 }
@@ -47,9 +48,14 @@ const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage(
   const responseActiveRef = useRef(false);
   // 아직 canplay 를 기다리는 응답 시작 콜백 — 턴이 끝나거나 실패하면 떼어 낸다(LOG D24 리뷰).
   const pendingStartRef = useRef<(() => void) | null>(null);
+  const pendingPlayingRef = useRef<(() => void) | null>(null);
+  const turnTokenRef = useRef(0); // gate 대기 중 턴이 바뀌면 늦게 풀린 gate 가 시작하지 못하게
   const clearPendingStart = useCallback(() => {
+    turnTokenRef.current += 1;
     if (pendingStartRef.current) responseRef.current?.removeEventListener('canplay', pendingStartRef.current);
+    if (pendingPlayingRef.current) responseRef.current?.removeEventListener('playing', pendingPlayingRef.current);
     pendingStartRef.current = null;
+    pendingPlayingRef.current = null;
   }, []);
 
   const cbRef = useRef({ onResponseEnded, onResponseError });
@@ -160,7 +166,7 @@ const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage(
         blobsRef.current = loaded;
         playFirstIdle();
       },
-      playResponse: (videoUrl, onReady) => {
+      playResponse: (videoUrl, onReady, gate) => {
         const video = responseRef.current;
         if (!video) return;
         clearPendingStart(); // 이전 턴이 canplay 전에 실패했다면 그 리스너가 남아 있다 — 이중 음성 방지
@@ -172,18 +178,32 @@ const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage(
           show(video, true);
           show(activeRef.current, false);
           show(standbyRef.current, false);
+          // 소리는 영상 프레임이 실제로 흐르기 시작할 때(playing) 시작한다 — 입 모양과 맞춘다(LOG D25)
+          const onPlaying = () => {
+            pendingPlayingRef.current = null;
+            onReady();
+          };
+          pendingPlayingRef.current = onPlaying;
+          video.addEventListener('playing', onPlaying, { once: true });
           void video.play().catch((e) => {
             // 자동 재생 거부(iOS 저전력 등)는 error 이벤트가 없다 — ended 도 오지 않으므로 직접 복구
             console.error('[SoCall] video play failed:', e);
             if (responseActiveRef.current) cbRef.current.onResponseError();
           });
-          onReady();
+        };
+        const token = turnTokenRef.current;
+        const begin = () => {
+          pendingStartRef.current = null;
+          if (!gate) return start();
+          void gate.then(() => {
+            if (token === turnTokenRef.current) start();
+          });
         };
         if (video.readyState >= 3) {
-          start(); // 이미 로드 완료(캐시)
+          begin(); // 이미 로드 완료(캐시)
         } else {
-          pendingStartRef.current = start;
-          video.addEventListener('canplay', start, { once: true });
+          pendingStartRef.current = begin;
+          video.addEventListener('canplay', begin, { once: true });
         }
       },
       endResponse: () => {

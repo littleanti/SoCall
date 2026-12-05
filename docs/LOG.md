@@ -3,6 +3,39 @@
 > 작성 규칙은 루트 [`CLAUDE.md`](../CLAUDE.md) GR-1을 따른다. 최신 항목이 맨 위, `Dn`은 이 파일 안에서만 통용되는 일련번호다.
 > 헤더: 미푸시 `## [Unreleased] — <작업일> · Dn. 제목` → 푸시 `## [<푸시일>] — Dn. 제목` (작업일이 푸시일과 다르면 `— <작업일> ·`를 남긴다).
 
+## [Unreleased] — 2026-12-05 · D25. 영상/음성 알고리즘 개선 — 입력 정규화·TTS 후처리·idle 루프·캐시·워밍업·A/V 싱크 [feat]
+- 상태: 완료
+- 배경: 사용자 요청(2026-12-05) "영상/음성 알고리즘 개선". 지금은 (1) 업로드 원본을 그대로 쓴다 — 휴대폰 사진의 EXIF 회전이 무시되고, 큰 사진은 SadTalker 시간만 늘리며, 홀수 해상도면 libx264(yuv420p) 재인코딩이 실패해 mp4v로 폴백(브라우저 검은 화면) 할 수 있다. 목소리 샘플의 앞뒤 무음·잡음·작은 음량이 그대로 화자 임베딩에 들어가고, m4a 등은 받지 못한다. (2) LLM 응답의 이모지·"ㅋㅋ"·마크다운을 TTS가 그대로 읽으려 하고, 합성 음성 앞뒤 무음·클리핑·float32 wav(용량 2배)가 그대로 나간다. (3) idle 영상은 3초짜리 3개를 이어 붙여 루프 경계에서 얼굴이 튄다. (4) 화자 임베딩·소스 3DMM 캐시가 1개짜리라 세션이 둘만 번갈아도 매번 다시 계산한다. (5) 첫 통화는 모델 로딩(수십 초)을 사용자가 기다린다. (6) 응답 음성은 영상 `canplay` 뒤에 fetch·디코드를 시작해 입 모양보다 늦게 나온다.
+- 범위:
+  1. `media.prepare_source_image` — EXIF 회전 반영·RGB·긴 변 ≤1024·짝수 해상도로 `source.jpg` 저장(세션 생성 시). `transcode_to_h264`에 짝수 scale 필터 + `-crf 20`.
+  2. `media.prepare_reference_audio` — ffmpeg로 mono 22050Hz 디코드(m4a·ogg 등 수용) → 80Hz 하이패스 → 무음 구간 제거(`librosa.effects.split`, top_db 35) → 피크 정규화 → 최대 30초. 유성 3초 미만이면 400 "목소리가 너무 짧아요…". SetupPage `accept="audio/*"`(D24에서 이관).
+  3. `tts.normalize_tts_text`(think 태그·마크다운·이모지·ㅋㅋ/ㅎㅎ→웃음·ㅠㅠ 제거, 공백 정리) + `tts.postprocess_tts_audio`(앞뒤 무음 트림·피크 −1dBFS·10ms 페이드·PCM_16). `TTS_SPEED`(기본 0.95 — 어르신 청취).
+  4. 캐시 LRU(8): 화자 임베딩(경로+mtime 키), 소스 3DMM(세션 폴더 `_3dmm/`에 보관 — 세션 정리 때 같이 지워짐).
+  5. idle 팰린드롬 루프 — 정방향 + 역방향을 이어 붙여 루프 경계가 이어지게 하고, `IDLE_VIDEO_COUNT` 3 → 2(준비 시간 단축). SadTalker `batch_size` 2, `SADTALKER_ENHANCER`(기본 None, `gfpgan` 선택) 구성값.
+  6. 서버 시작 시 TTS·SadTalker 워밍업을 GPU 큐에 넣는다(`SOCALL_WARMUP=0`이면 끔 — 테스트).
+  7. 프론트 A/V 싱크 — 응답 음성을 먼저 받아 디코드해 두고, 영상 `playing` 이벤트에서 소리를 시작한다.
+- 문서 검토(4종):
+  - PRD — 변경 예정: FR-1(목소리 형식 확대·짧은 샘플 안내), FR-9(텍스트 정규화·후처리·속도), FR-10(사진 정규화), FR-12(idle 팰린드롬·개수), FR-13(A/V 싱크).
+  - TRD — 변경 예정: §3.1(구성값 `TTS_SPEED`·`SADTALKER_ENHANCER`·`SADTALKER_BATCH_SIZE`·`IDLE_VIDEO_COUNT`·`MAX_SOURCE_SIDE`·`REF_AUDIO_*`·`SOCALL_WARMUP`), §3.2(tts·avatar·media 계약), §5.4(재생 싱크), §10(테스트).
+  - PLAN — 변경 예정: M12 항목.
+  - LOG — 변경 예정: 본 항목.
+- 변경 파일(예정): `backend/{config,media,tts,avatar,session_manager,server}.py`, `backend/tests/test_media.py`(신규)·`test_tts.py`(신규)·`test_server.py`, `frontend/src/{hooks/useWebAudio.ts,components/VideoStage.tsx,routes/CallPage.tsx,routes/SetupPage.tsx}`
+- 검증(예정): unittest(텍스트 정규화·오디오 후처리·참조 음성 무음 제거/짧음 오류·사진 EXIF/짝수/축소), build, GPU 스모크(팰린드롬 idle 길이 2배·H.264), live E2E — 준비 시간·한 턴 시간을 D24 실측(준비 53.1s, 턴 70.7s)과 비교, 브라우저 재생 확인.
+- 재검토(②) 정정: (a) `librosa`를 media.py에서 import하면 numba까지 끌려와 서버 import(현재 ~1.3s)·테스트가 느려진다 → 하이패스는 ffmpeg `highpass` 필터, 무음 제거는 numpy 프레임 RMS(최대 대비 −35dB)로 직접 구현. (b) `TTS_SPEED` 0.95는 한국어 음질을 귀로 확인할 수 없어 위험 → 구성값만 두고 기본 1.0(변화 없음). (c) 참조 음성 정규화는 `POST /api/session` 안에서 동기로 돈다(짧은 샘플 400을 즉시 알려야 하므로) — D24 "즉시 응답"이 디코드 시간(1초 안팎)만큼 늘어나는 것을 감수하고 실측해 기록한다. (d) 투명 PNG는 흰 배경에 합성해 RGB로 — 검은 배경이 얼굴 검출을 방해하지 않게.
+- 실제 수행:
+  - `media.py`: `prepare_source_image`(EXIF·RGB/흰 배경·긴 변 1024·짝수, JPEG 95), `prepare_reference_audio`(업로드를 세션 폴더 임시 파일로 → ffmpeg `-t 300`·highpass 80Hz·mono 22050 → 유성 구간(50ms 여유, 겹치면 병합) → <3s면 `MediaInputError` → ≤30s → 피크 −1dBFS → PCM_16), `voiced_intervals`(numpy 제곱 누적합 RMS), `normalize_peak`, `make_palindrome_loop`, `transcode_to_h264` 짝수 scale + crf 20, `MediaInputError`.
+  - `tts.py`: `normalize_tts_text`, `postprocess_tts_audio`, 화자 임베딩 LRU(8, (abspath, mtime)), `speed=TTS_SPEED`, PCM_16 저장. `avatar.py`: 3DMM LRU(8, 세션 폴더 `_3dmm/`, 파일이 지워졌으면 재계산), `SADTALKER_BATCH_SIZE`·`SADTALKER_ENHANCER`, idle `idle_i_fwd.mp4` → 팰린드롬 `idle_i.mp4`(실패 시 정방향). `config.py`: 구성값 7개 + `IDLE_VIDEO_COUNT` 2.
+  - `session_manager.py`: `create_session`이 입력을 정규화해 저장(실패 시 폴더 삭제), `warmup()`(GPU 큐). `server.py`: `MediaInputError` → 400, lifespan `WARMUP_ON_START`.
+  - 프론트: `useWebAudio.loadAudio`(15s 시간 제한)·`playBuffer`, `VideoStage.playResponse(url, onReady, gate)` — 영상 로딩과 음성 디코드를 병렬로 하고 둘 다 끝나면 `play()`, 소리는 `playing` 이벤트에서(턴 토큰으로 늦은 gate 무시). `SetupPage` `accept="audio/*"`.
+- D25 독립 리뷰(code-reviewer, HIGH 1 · MEDIUM 3 · LOW 2) 반영: (H1) 표준 입력 파이프로 디코드하면 색인(moov)이 끝에 있는 긴 m4a·mov·3gp가 되감기를 못 해 400 → 임시 파일 입력 + 정리. (M1) 여유를 붙인 유성 구간이 겹친 채 이어 붙어 같은 소리가 반복(0.4s×10 → 6.52s) → 구간 병합. (M2) 프레임 행렬 float64 복사로 5분 음성에 404MB → 디코드 앞 5분 제한 + 누적합 RMS. (M3) ffmpeg 부재·시간 초과까지 "파일을 읽지 못했어요"(400)로 위장 → 인프라 오류는 예외 그대로(500 + 로그), 디코드 실패는 stderr 끝부분을 로그. (L) `1~2시간` → "1에서 2시간", `3 > 2` 보존(줄 앞 인용 기호만 제거), ㅇㅇ/ㄴㄴ/ㅇㅋ → 응/아니/오케이. (L) 음성 디코드가 끝나야 영상 로딩을 시작하던 직렬 대기 → gate로 병렬화 + fetch 15s 제한.
+- 예정 대비 차이: (1) ②에서 정정한 대로 librosa 대신 numpy·ffmpeg, `TTS_SPEED` 기본 1.0. (2) 참조 음성 디코드는 파이프가 아니라 임시 파일(리뷰 H1). (3) 계획에 없던 것: 디코드 앞 5분 제한(`REF_AUDIO_DECODE_MAX_S`), 오디오 fetch 시간 제한, 짧은 은어(ㅇㅇ 등) 치환.
+- 변경 파일: `backend/{config,media,tts,avatar,session_manager,server}.py`, `backend/tests/{test_media,test_tts}.py`(신규)·`test_server.py`, `frontend/src/{hooks/useWebAudio.ts,components/VideoStage.tsx,routes/CallPage.tsx,routes/SetupPage.tsx}`, `docs/{PRD,TRD,PLAN,LOG}.md`.
+- 검증:
+  - unittest **60건 통과**(test_media 16: 사진 축소·짝수·EXIF·투명·비이미지, 유성 구간, 참조 음성 무음 제거·30s 상한·짧음·디코드 불가·m4a·**색인 끝 60s m4a**·**겹침 병합**, 팰린드롬 길이; test_tts 4: 정규화 12케이스·후처리). `npm run build` 통과.
+  - live E2E(GPU·Gemini, 서버 기동 직후): 무음 목소리 → 400 "목소리가 너무 짧아요". `POST /api/session` 0.21s(정규화 포함, 리뷰 반영 뒤 0.26s), `source.jpg` JPEG 412×530, `ref_audio` 25.3s → 22.3s PCM_16. 워밍업 34.5s(TTS·SadTalker). 준비 ready 59.2s(워밍업 대기 포함) / **warm 25.7s**(D24 53.1s). idle 2개 각 5.92s(팰린드롬) H.264. 한 턴 **43.9s**(D24 70.7s — llm 3.6s, tts 6.5s, video 33.8s), 응답 wav 24kHz PCM_16, mp4 H.264.
+  - 브라우저(Playwright): idle 길이 5.92s 확인, 이모지 섞인 메시지 → 단계 문구 → 재생 → idle 복귀, 콘솔 오류 0. 소리·입 모양 싱크는 귀·눈으로 확인하지 못함(헤드리스).
+  - 미실행: 음성 모드 브라우저 회귀, 모바일 실기기, `SADTALKER_ENHANCER=gfpgan` 경로(기본 꺼짐).
+
 ## [Unreleased] — 2026-12-05 · D24. 통화 UX 개선 — 즉시 입장·준비 화면·단계 표시·다시 보내기 [feat]
 - 상태: 완료
 - 배경: 사용자 요청(2026-12-05) "UX 개선". 지금은 "통화 시작"을 누르면 SetupPage 버튼이 "준비 중..."인 채로 30~60초(분석 + idle 3개) 멈춰 있고, 응답 한 턴도 20초 넘게 3-dot만 보인다. 어르신이 "고장 났나" 하고 이탈하기 쉬운 구간이다. 통화 중 실패하면 다시 입력해야 하고, 세션이 만료되면 빈 화면에 토스트만 뜬다.

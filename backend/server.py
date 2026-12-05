@@ -24,8 +24,10 @@ from config import (
     SESSION_DIR, DIST_DIR,
     SESSION_TTL_S, SESSION_CLEANUP_INTERVAL_S,
     MAX_PHOTO_BYTES, MAX_AUDIO_BYTES, MAX_MESSAGE_CHARS,
+    WARMUP_ON_START,
 )
 from session_manager import Job, Session, SessionManager, SessionNotReady
+from media import MediaInputError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("socall.server")
@@ -127,6 +129,8 @@ async def lifespan(app: FastAPI):
     _loop = asyncio.get_running_loop()
     manager.set_job_listener(_on_job_update)
     manager.set_session_listener(_on_session_update)
+    if WARMUP_ON_START:
+        manager.warmup()
 
     async def cleanup_loop():
         while True:
@@ -266,10 +270,13 @@ async def create_session(
         return _error(e.message, e.status)
 
     # 파일 쓰기(최대 수십 MB)는 스레드에서. 대화 원문·이름은 Session 에만(응답·로그·디스크 미포함, DR-6/7/8).
-    session = await run_in_threadpool(
-        manager.create_session, photo_data, audio_data, chat_history,
-        name=name.strip(), my_name=my_name.strip(),
-    )
+    try:
+        session = await run_in_threadpool(
+            manager.create_session, photo_data, audio_data, chat_history,
+            name=name.strip(), my_name=my_name.strip(),
+        )
+    except MediaInputError as e:  # 사진이 아님·목소리 디코드 불가·말소리 3초 미만 (LOG D25)
+        return _error(str(e), 400)
     return JSONResponse({"session_id": session.session_id, "state": session.state})
 
 

@@ -68,7 +68,12 @@
 | `PERSONA_ANALYSIS_MAX_CHARS` | `6000` | 프론트 `MAX_CHAT_CHARS`와 동일 |
 | `DIST_DIR` | `frontend/dist` | |
 | `TTS_MODEL` / `TTS_LANGUAGE` | `…/xtts_v2` / `"ko"` | |
-| `IDLE_VIDEO_COUNT` / `IDLE_DURATION_SEC` / `NOISE_AMPLITUDE` | `3` / `3.0` / `0.002` | |
+| `TTS_SPEED` | env 또는 `1.0` | XTTS `speed` — 어르신용 감속은 청취 확인 후 (D25) |
+| `SADTALKER_BATCH_SIZE` / `SADTALKER_ENHANCER` | env 또는 `2` / env 또는 `None`(`gfpgan`) | facerender 배치·화질 보정 (D25) |
+| `WARMUP_ON_START` | env `SOCALL_WARMUP` ≠ `0` | 시작 시 GPU 큐에 모델 로딩(실측 34.5s) (D25) |
+| `IDLE_VIDEO_COUNT` / `IDLE_DURATION_SEC` / `NOISE_AMPLITUDE` | `2` / `3.0` / `0.002` | idle 1개 = 3초 정방향 + 역방향 ≈ 5.9초 (D25, 예전 3개) |
+| `MAX_SOURCE_SIDE` | `1024` | 저장 사진 긴 변·짝수 해상도 (D25) |
+| `REF_AUDIO_SR` / `REF_AUDIO_MAX_S` / `REF_AUDIO_MIN_VOICED_S` / `REF_AUDIO_TOP_DB` | `22050` / `30` / `3` / `35` | 참조 음성 정규화 (D25) |
 | `SESSION_TTL_S` / `SESSION_CLEANUP_INTERVAL_S` | `3600` / `600` | 마지막 활동 기준 만료 / 검사 주기 (D23) |
 | `MAX_PHOTO_BYTES` / `MAX_AUDIO_BYTES` | `15MB` / `30MB` | 업로드 상한 → 413 (D23) |
 | `MAX_MESSAGE_CHARS` | `500` | `/api/message` 상한 → 400, 프론트 `maxLength` 동일 (D23) |
@@ -81,7 +86,7 @@
 | `persona.py` | 대화 파싱·분석·통화 프롬프트 (§12) | 없음 |
 | `tts.py` | XTTS v2 | 첫 `get_tts_model()` 때 |
 | `avatar.py` | SadTalker·idle | 첫 사용 때 |
-| `media.py` | ffmpeg | 없음 |
+| `media.py` | 입력 정규화(PIL·ffmpeg·numpy)·재인코딩·팰린드롬 | 없음 |
 | `compat.py` | `torch.load(weights_only=False)`·`torchaudio.load`→soundfile 패치, `apply()` 1회 | `apply()` 때 |
 ```python
 # pipeline.py
@@ -93,14 +98,28 @@ run_turn(*, persona_prompt, history, ref_audio, source_image, out_dir, turn_id, 
 TurnResult(response_text, audio_filename, video_filename)
 # tts.py
 get_tts_model() -> TTS | None        # compat.apply() 후 지연 import, cuda 우선 싱글턴
-get_speaker_latents(path)            # 단일 항목 캐시, gpt_cond_len=30
-synthesize_voice(text, speaker_wav, out) -> str   # temperature 0.3, repetition_penalty 10, top_k 30, top_p 0.85
+get_speaker_latents(path)            # LRU(8), 키 (abspath, mtime), gpt_cond_len=30
+normalize_tts_text(text) -> str      # think·마크다운·줄 앞 인용·이모지 제거, 1~2→1에서 2, ㅋㅋ/ㅎㅎ→하하, ㅇㅇ/ㄴㄴ/ㅇㅋ→응/아니/오케이,
+                                     # ㅠㅠ·자모·~ 제거 (빈 결과 → "네.")
+postprocess_tts_audio(wav, sr)       # 앞뒤 무음(앞 30ms·뒤 80ms 여유)·피크 −1dBFS·10ms 페이드
+synthesize_voice(text, speaker_wav, out) -> str   # 정규화 → temperature 0.3, repetition_penalty 10, top_k 30, top_p 0.85,
+                                                  # speed=TTS_SPEED → 후처리 → PCM_16
 class TTSError                       # 모델·화자 임베딩 준비 실패 (예전엔 None 반환 후 진행 → SadTalker 엉뚱한 오류)
 # avatar.py
 get_sadtalker_models() -> dict | None   # SadTalker 모듈 지연 import, size 256
-animate_avatar(source_image, driven_audio, output_path=None) -> str  # still, pose_style 0, batch 1, enhancer None
-    # 소스 3DMM 전처리 단일 항목 캐시 → media.transcode_to_h264(libx264·yuv420p·+faststart), 실패 시 원본 이동
-generate_idle_videos(source_image, out_dir, count=3) -> list[str]   # 저진폭 노이즈 wav(seed=i*42)로 구동
+animate_avatar(source_image, driven_audio, output_path=None) -> str  # still, pose_style 0, batch SADTALKER_BATCH_SIZE,
+    # enhancer SADTALKER_ENHANCER. 소스 3DMM LRU(8, 키 (경로, mtime), 파일은 세션 폴더 _3dmm/ — 지워졌으면 재계산)
+    # → media.transcode_to_h264(짝수 scale·libx264 crf 20·yuv420p·+faststart), 실패 시 원본 이동
+generate_idle_videos(source_image, out_dir, count, on_video=None) -> list[str]   # 노이즈 wav(seed=i*42) → idle_i_fwd.mp4
+    # → media.make_palindrome_loop → idle_i.mp4 (실패 시 정방향만)
+# media.py (LOG D25)
+prepare_source_image(data, dst) -> (w, h)        # EXIF transpose·RGB(투명 → 흰 배경)·긴 변 ≤1024·짝수, JPEG 95
+prepare_reference_audio(data, dst) -> seconds    # 세션 폴더 임시 파일(색인이 끝인 m4a 대비) → ffmpeg 앞 300s 디코드(mono 22050,
+                                                 # highpass 80Hz) → 유성 구간(50ms 여유, 겹침 병합) → <3s 면 MediaInputError
+                                                 # → ≤30s → 피크 −1dBFS → PCM_16. ffmpeg 부재·시간 초과는 예외 그대로(500)
+voiced_intervals(y, top_db) / normalize_peak(y)  # numpy 제곱 누적합 RMS(프레임 2048/512) — librosa 미사용(numba import 비용)
+make_palindrome_loop(src, dst) -> bool           # split → reverse·trim(첫 프레임) → concat, 무음
+class MediaInputError(ValueError)                # 사용자 문구 → /api/session 400
 class AvatarError;  class FaceNotFoundError(AvatarError)            # 얼굴 미검출 = 사용자 조치 필요
 ```
 
@@ -116,7 +135,8 @@ Session(session_id=uuid4.hex[:12], session_dir, persona, source_image="source.jp
 Session.state_payload() -> {state, persona_done, persona_analyzed, idle_done, idle_total, error?}
 SessionManager(_gpu=ThreadPoolExecutor(1), _io=ThreadPoolExecutor(4))
 SessionManager.create_session(photo, audio, chat_history, name="", my_name="") -> Session
-    # 파일 저장 + 정적 페르소나로 등록 후 즉시 반환. _prepare_persona(I/O 풀)·_prepare_idle(GPU 큐) 병렬 제출
+    # 입력 정규화(prepare_source_image·prepare_reference_audio, 실패 시 폴더 삭제 후 MediaInputError) + 정적 페르소나로 등록 후 반환.
+SessionManager.warmup()   # GPU 큐에 TTS·SadTalker 로딩 제출 (lifespan, WARMUP_ON_START) _prepare_persona(I/O 풀)·_prepare_idle(GPU 큐) 병렬 제출
 SessionManager.get_session(sid, touch=True)   # 조회 = 활동, last_active 갱신(락 안 — 만료 판정과 경합 없음)
 SessionManager.submit_message(sid, text)      # state != ready → SessionNotReady. history에 user 추가 → GPU 큐에 run_turn
 SessionManager.set_job_listener(fn(sid, job))         # 단계 진입·완료·오류 — GPU 워커 스레드에서 호출
@@ -131,7 +151,7 @@ SessionManager.cleanup_expired(ttl=SESSION_TTL_S)   # now - last_active > ttl, �
 
 | 경로 | 요청 | 응답 |
 |---|---|---|
-| `POST /api/session` | multipart `photo`(≤15MB), `audio`(≤30MB), `chat_history`, `name?`, `my_name?` | `{session_id, state:"preparing"}` — 검증·저장 후 즉시(실측 0.12s). 413 크기 초과(청크 전송 포함), 400 빈 파일 |
+| `POST /api/session` | multipart `photo`(≤15MB), `audio`(≤30MB, `audio/*`), `chat_history`, `name?`, `my_name?` | `{session_id, state:"preparing"}` — 검증·정규화·저장 후 즉시(실측 0.21s, 25초 음성 포함). 413 크기 초과(청크 전송 포함), 400 빈 파일·사진 아님·목소리 디코드 불가·말소리 3초 미만 |
 | `GET /api/session/{sid}` | — | `state_payload()` — `{state, persona_done, persona_analyzed, idle_done, idle_total, error?}` (404 "통화가 끝났거나 찾을 수 없어요.") |
 | `GET /api/idle/{sid}` | — | `{idle_videos: ["/media/<sid>/idle_0.mp4", …]}` |
 | `POST /api/message` | JSON `{session_id, text}` (text ≤ 500자) | `{job_id}` (400 형식·빈 값·길이, 404 세션 없음, 409 준비 중·준비 실패 — 문구 구분) |
@@ -209,7 +229,7 @@ frontend/src/
 | `hooks/useJobRunner` | `submit`→`POST /api/message`→WS `job_stage`(중복 단계 무시)·`job_complete`. `busy`는 전송부터 재생 종료 `finish()`까지(job_id 받기 전 구간 포함 — 이중 전송 창 제거). WS 미연결 1.5s 폴링, 연결 중에도 5s 안전 폴링(재연결 사이 유실 대비). job_id보다 먼저 온 완료 메시지는 보관 후 매칭(즉시 실패 경합) |
 | `hooks/useVoiceInput` | §11 반-이중 루프·B1~B5, `resume()`은 응답 종료·작업 오류 뒤 음성 모드면 다시 청취 |
 | `ChatLog` · `VoicePanel`(+`ModeToggle`·`InsecureContextNotice`) · `TextInputBar`(`maxLength=500`) | 표시 전용 |
-- 응답 영상 muted + Web Audio, `canplay`에서 영상·소리 동시 시작. 콜백은 ref 미러(재연결·재생성 없음).
+- 응답 영상 muted + Web Audio. 음성은 `useWebAudio.loadAudio`(15s 제한)로 디코드하는 동안 영상도 병렬로 로딩하고(`playResponse(url, onReady, gate)`), 둘 다 준비되면 `play()` → `playing` 이벤트에서 `playBuffer`로 시작한다(LOG D25 — 예전엔 `canplay` 뒤에야 fetch·디코드를 시작해 소리가 늦었다). 대기 중 `canplay`·`playing` 리스너는 턴이 끝나거나 실패하면 떼어 낸다. 콜백은 ref 미러(재연결·재생성 없음).
 
 ## 6. 배포 / 서버 / CORS
 - 프로덕션은 FastAPI가 `frontend/dist`를 서빙(CORS 없음), 개발은 Vite proxy.
@@ -236,7 +256,7 @@ python backend/server.py                        # repo 루트에서, :8000
 - 해소된 한계(D21 기록 → D23): `/media` 형식 미검증, 업로드 크기 무제한, `/api/session` 이벤트 루프 블로킹.
 
 ## 10. 테스트 전략
-- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_server.py`(미디어 화이트리스트·업로드 제한(청크 포함)·메시지 검증·비동기 준비와 `session_state` 순서·준비 중 409·얼굴 미검출 → error·`job_stage` 순서·실패 롤백·WS 4404·만료 18). 서버 import가 torch를 끌어오지 않아 약 1초.
+- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_media.py`(사진 정규화·무음 검출·참조 음성·m4a(색인 끝 포함)·겹침 병합·팰린드롬 16), `test_tts.py`(텍스트 정규화·후처리 4), `test_server.py`(미디어 화이트리스트·업로드 제한(청크 포함)·메시지 검증·비동기 준비와 `session_state` 순서·준비 중 409·얼굴 미검출 → error·`job_stage` 순서·실패 롤백·WS 4404·만료 18). 서버 import가 torch를 끌어오지 않아 약 1초.
 - 정적 게이트: `npm run build`, `python -m py_compile backend/*.py`. 변경마다 적대적 리뷰.
 - live(GPU·브라우저 필요)는 `RUNBOOK.md` — 5a LLM 경로, 5b 모바일 재생, 5c 딥링크·WS, 6 음성, 6g 트리아지.
 

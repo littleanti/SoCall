@@ -28,6 +28,11 @@ FASTAPI_PORT = 8000
 SESSION_TTL_S = 3600                    # 마지막 활동 후 이 시간이 지나면 세션 삭제(작업 중이면 보류)
 SESSION_CLEANUP_INTERVAL_S = 600        # 만료 검사 주기
 MAX_PHOTO_BYTES = 15 * 1024 * 1024      # 사진 업로드 상한
+MAX_SOURCE_SIDE = 1024                  # 저장 사진 긴 변 상한(짝수 해상도로 맞춤) — SadTalker 시간·libx264 호환 (LOG D25)
+REF_AUDIO_SR = 22050                    # 참조 음성 정규화 샘플레이트(XTTS 조건 입력)
+REF_AUDIO_MAX_S = 30.0                  # 무음 제거 뒤 참조 음성 최대 길이
+REF_AUDIO_MIN_VOICED_S = 3.0            # 이보다 짧으면 400 — 목소리 복제가 안 된다
+REF_AUDIO_TOP_DB = 35.0                 # 최대 대비 이만큼 작은 프레임은 무음으로 본다
 MAX_AUDIO_BYTES = 30 * 1024 * 1024      # 목소리 샘플 업로드 상한
 MAX_MESSAGE_CHARS = 500                 # 통화 메시지 1건 상한 (프론트 입력창 maxLength 와 동일)
 
@@ -75,9 +80,13 @@ DIST_DIR = os.path.join(REPO_ROOT, "frontend", "dist")
 # === TTS 설정 ===
 TTS_MODEL = "tts_models/multilingual/multi-dataset/xtts_v2"
 TTS_LANGUAGE = "ko"
+TTS_SPEED = float(os.getenv("TTS_SPEED", "1.0"))   # XTTS 말 속도(1.0 = 원래 속도). 어르신용 0.95 등은 청취 확인 후 (LOG D25)
+SADTALKER_BATCH_SIZE = int(os.getenv("SADTALKER_BATCH_SIZE", "2"))   # facerender 배치 (LOG D25)
+SADTALKER_ENHANCER = os.getenv("SADTALKER_ENHANCER") or None   # None | "gfpgan" — 화질↑·시간↑ (LOG D25)
+WARMUP_ON_START = os.getenv("SOCALL_WARMUP", "1") != "0"   # 서버 시작 시 TTS·SadTalker 미리 로딩 (LOG D25)
 
 # === Idle 영상 설정 ===
-IDLE_VIDEO_COUNT = 3
+IDLE_VIDEO_COUNT = 2   # 팰린드롬 루프(정방향+역방향)라 2개면 충분 — 준비 시간 단축 (LOG D25)
 IDLE_DURATION_SEC = 3.0
 NOISE_AMPLITUDE = 0.002
 

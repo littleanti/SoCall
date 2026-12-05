@@ -27,6 +27,7 @@ from config import IDLE_VIDEO_COUNT, PERSONA_ANALYSIS_MAX_CHARS, SESSION_DIR, SE
 from llm import LLMError
 from persona import build_persona, parse_kakao_chat_tail, resolve_persona
 from pipeline import generate_idle_videos, run_turn, STAGE_TTS
+from media import prepare_reference_audio, prepare_source_image
 from tts import TTSError
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,24 @@ class SessionManager:
             logger.exception("listener failed")
 
     # ── 세션 ──
+    def warmup(self) -> None:
+        """TTS·SadTalker 모델을 GPU 큐에서 미리 올린다 — 첫 통화가 모델 로딩을 기다리지 않게 (LOG D25).
+
+        GPU 큐에 넣으므로 그사이 들어온 세션 준비는 워밍업 뒤에 줄 선다(어차피 같은 로딩이 필요하다).
+        """
+        def _run() -> None:
+            t = time.time()
+            try:
+                from avatar import get_sadtalker_models
+                from tts import get_tts_model
+                tts_ok = get_tts_model() is not None
+                st_ok = get_sadtalker_models() is not None
+                logger.info("warmup done in %.1fs (tts=%s, sadtalker=%s)", time.time() - t, tts_ok, st_ok)
+            except Exception:
+                logger.exception("warmup failed")
+
+        self._gpu.submit(_run)
+
     def create_session(
         self,
         source_image_data: bytes,
@@ -154,10 +173,13 @@ class SessionManager:
 
         image_path = os.path.join(session_dir, "source.jpg")
         audio_path = os.path.join(session_dir, "ref_audio.wav")
-        with open(image_path, "wb") as f:
-            f.write(source_image_data)
-        with open(audio_path, "wb") as f:
-            f.write(ref_audio_data)
+        # 원본을 그대로 쓰지 않고 정규화해 저장한다 — 사진 EXIF·크기·짝수 해상도, 목소리 디코드·무음 제거 (LOG D25)
+        try:
+            prepare_source_image(source_image_data, image_path)
+            prepare_reference_audio(ref_audio_data, audio_path)
+        except Exception:
+            shutil.rmtree(session_dir, ignore_errors=True)
+            raise
 
         session = Session(
             session_id=session_id,

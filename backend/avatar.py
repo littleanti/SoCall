@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import threading
+from collections import OrderedDict
 from time import strftime
 
 import numpy as np
@@ -19,9 +20,9 @@ import soundfile as sf
 import compat
 from config import (
     SADTALKER_DIR, SADTALKER_CHECKPOINT_DIR, SADTALKER_RESULT_DIR, SADTALKER_PREPROCESS,
-    OUTPUT_DIR, IDLE_DURATION_SEC, NOISE_AMPLITUDE,
+    OUTPUT_DIR, IDLE_DURATION_SEC, NOISE_AMPLITUDE, SADTALKER_BATCH_SIZE, SADTALKER_ENHANCER,
 )
-from media import transcode_to_h264
+from media import make_palindrome_loop, transcode_to_h264
 
 
 class AvatarError(Exception):
@@ -40,7 +41,10 @@ _st = None                 # SadTalker 내부 함수/클래스 묶음(dict). imp
 _sadtalker_models = None
 _load_lock = threading.Lock()
 # 소스 이미지 3DMM 전처리 캐시 (동일 이미지 재사용)
-_source_image_cache = {"path": None, "first_coeff_path": None, "crop_pic_path": None, "crop_info": None}
+# 소스 3DMM LRU 캐시 — 키 (경로, mtime), 값은 세션 폴더 _3dmm/ 의 파일 (LOG D25, 예전엔 1개짜리)
+SOURCE_CACHE_SIZE = 8
+_source_cache: "OrderedDict" = OrderedDict()
+_source_lock = threading.Lock()
 
 
 def _sadtalker_modules():
@@ -107,13 +111,40 @@ def get_sadtalker_models():
 # 토킹헤드 영상
 # ──────────────────────────────────────────────
 
+def _source_key(pic_path: str):
+    try:
+        return (pic_path, os.path.getmtime(pic_path))
+    except OSError:
+        return (pic_path, None)
+
+
+def _get_source_cache(pic_path: str):
+    """(first_coeff_path, crop_pic_path, crop_info) 또는 None. 파일이 지워졌으면(세션 만료) 버린다."""
+    key = _source_key(pic_path)
+    with _source_lock:
+        hit = _source_cache.get(key)
+        if hit is None:
+            return None
+        if not (os.path.exists(hit[0]) and os.path.exists(hit[1])):
+            del _source_cache[key]
+            return None
+        _source_cache.move_to_end(key)
+        return hit
+
+
+def _put_source_cache(pic_path: str, value) -> None:
+    with _source_lock:
+        _source_cache[_source_key(pic_path)] = value
+        while len(_source_cache) > SOURCE_CACHE_SIZE:
+            _source_cache.popitem(last=False)
+
+
 def animate_avatar(source_image: str, driven_audio: str, output_path: str | None = None) -> str:
     """사진(source_image)을 음성(driven_audio)에 맞춰 말하게 한 mp4 경로를 돌려준다.
 
     Raises:
         AvatarError: SadTalker 미설치·체크포인트 없음·얼굴 미검출·실행 실패.
     """
-    global _source_image_cache
 
     st = _sadtalker_modules()
     if st is None:
@@ -145,8 +176,9 @@ def animate_avatar(source_image: str, driven_audio: str, output_path: str | None
         save_dir = os.path.join(SADTALKER_RESULT_DIR, strftime("%Y_%m_%d_%H.%M.%S"))
         os.makedirs(save_dir, exist_ok=True)
 
-        # 소스 이미지 3DMM 전처리 (동일 이미지면 캐시 재사용)
-        if _source_image_cache["path"] != pic_path:
+        # 소스 이미지 3DMM 전처리 (LRU 캐시 — 같은 사진이면 재사용)
+        cached = _get_source_cache(pic_path)
+        if cached is None:
             first_frame_dir = os.path.join(save_dir, "first_frame_dir")
             os.makedirs(first_frame_dir, exist_ok=True)
             first_coeff_path, crop_pic_path, crop_info = preprocess_model.generate(
@@ -155,21 +187,14 @@ def animate_avatar(source_image: str, driven_audio: str, output_path: str | None
             if first_coeff_path is None:
                 raise FaceNotFoundError("사진에서 얼굴을 찾지 못했어요. 정면 얼굴이 잘 보이는 사진을 올려 주세요.")
 
-            cache_dir = os.path.join(OUTPUT_DIR, "_source_cache")
+            # 사진 옆(세션 폴더)에 보관 — 세션이 지워지면 함께 지워진다
+            cache_dir = os.path.join(os.path.dirname(pic_path), "_3dmm")
             os.makedirs(cache_dir, exist_ok=True)
-            cached_coeff = shutil.copy2(first_coeff_path, cache_dir)
-            cached_crop = shutil.copy2(crop_pic_path, cache_dir)
-
-            _source_image_cache = {
-                "path": pic_path,
-                "first_coeff_path": cached_coeff,
-                "crop_pic_path": cached_crop,
-                "crop_info": crop_info,
-            }
+            first_coeff_path = shutil.copy2(first_coeff_path, cache_dir)
+            crop_pic_path = shutil.copy2(crop_pic_path, cache_dir)
+            _put_source_cache(pic_path, (first_coeff_path, crop_pic_path, crop_info))
         else:
-            first_coeff_path = _source_image_cache["first_coeff_path"]
-            crop_pic_path = _source_image_cache["crop_pic_path"]
-            crop_info = _source_image_cache["crop_info"]
+            first_coeff_path, crop_pic_path, crop_info = cached
 
         # audio → coefficients
         batch = st["get_data"](first_coeff_path, audio_path, device, ref_eyeblink_coeff_path=None, still=True)
@@ -178,11 +203,12 @@ def animate_avatar(source_image: str, driven_audio: str, output_path: str | None
         # coefficients → video
         data = st["get_facerender_data"](
             coeff_path, crop_pic_path, first_coeff_path, audio_path,
-            batch_size=1, expression_scale=1.0, still_mode=True, preprocess=SADTALKER_PREPROCESS, size=256,
+            batch_size=SADTALKER_BATCH_SIZE, expression_scale=1.0, still_mode=True, preprocess=SADTALKER_PREPROCESS,
+            size=256,
         )
         result = animate_from_coeff.generate(
             data, save_dir, pic_path, crop_info,
-            enhancer=None, background_enhancer=None, preprocess=SADTALKER_PREPROCESS, img_size=256,
+            enhancer=SADTALKER_ENHANCER, background_enhancer=None, preprocess=SADTALKER_PREPROCESS, img_size=256,
         )
 
         final_path = output_path or (save_dir + ".mp4")
@@ -234,7 +260,14 @@ def generate_idle_videos(source_image: str, output_dir: str, count: int = 3, on_
     for i in range(count):
         wav_path = os.path.join(output_dir, f"idle_{i}.wav")
         generate_near_silent_wav(wav_path, seed=i * 42)
-        video_path = animate_avatar(source_image, wav_path, output_path=os.path.join(output_dir, f"idle_{i}.mp4"))
+        forward = os.path.join(output_dir, f"idle_{i}_fwd.mp4")
+        video_path = os.path.join(output_dir, f"idle_{i}.mp4")
+        animate_avatar(source_image, wav_path, output_path=forward)
+        # 정방향 + 역방향 → 반복 재생해도 마지막 프레임이 첫 프레임으로 이어진다 (LOG D25). 실패하면 정방향만.
+        if make_palindrome_loop(forward, video_path):
+            os.remove(forward)
+        else:
+            os.replace(forward, video_path)
         idle_videos.append(video_path)
         if on_video is not None:
             on_video(len(idle_videos))

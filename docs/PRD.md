@@ -53,7 +53,7 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 > 각 항목 끝의 *구현*은 현재 코드 위치다.
 
 ### 4.1 세션 & 입력
-- FR-1. 인물 사진(jpg/png)·목소리 샘플(wav/mp3)·대화 내역(텍스트)을 올려 세션을 만든다. 사진 15MB·목소리 30MB를 넘거나 빈 파일이면 이유를 알려 준다(413/400 — 청크 전송 포함, 업로드 전 클라이언트도 같은 한도로 확인). 업로드가 끝나면 **바로 통화 화면으로 들어가고**(응답 ~0.1초) 준비는 백그라운드로 진행된다(§D24). SetupPage는 사진(정면·밝은 곳)·목소리(조용한 곳, 혼자 10초 이상) 가이드를 보여 준다. *구현: `server.py` `POST /api/session`, `SetupPage.tsx`*
+- FR-1. 인물 사진(jpg/png)·목소리 샘플(wav·mp3·m4a 등 `audio/*`)·대화 내역(텍스트)을 올려 세션을 만든다. 서버가 사진(EXIF 회전·긴 변 1024·짝수 해상도)과 목소리(무음 제거·음량 정규화·최대 30초)를 정규화해 저장하고, 말소리가 3초 미만이거나 읽을 수 없는 파일이면 바로 400으로 알려 준다(§D25). 사진 15MB·목소리 30MB를 넘거나 빈 파일이면 이유를 알려 준다(413/400 — 청크 전송 포함, 업로드 전 클라이언트도 같은 한도로 확인). 업로드가 끝나면 **바로 통화 화면으로 들어가고**(응답 ~0.1초) 준비는 백그라운드로 진행된다(§D24). SetupPage는 사진(정면·밝은 곳)·목소리(조용한 곳, 혼자 10초 이상) 가이드를 보여 준다. *구현: `server.py` `POST /api/session`, `SetupPage.tsx`*
 - FR-2. 세션 생성 직후 페르소나 분석과 idle 영상 N개(`IDLE_VIDEO_COUNT=3`) 생성을 병렬로 돌리고, 끝날 때까지 "전화 거는 중..." 화면(사진·펄스·단계 문구 "얼굴을 준비하고 있어요 (k/N)"·경과 시간)을 보여 준다. 준비가 끝나면 idle 영상으로 넘어간다. 사진에서 얼굴을 찾지 못하는 등 준비가 실패하면 같은 화면에서 사유와 "처음으로"를 보여 준다(동기 422 → `state=error`, §D24). 준비 중에는 메시지를 받지 않는다(409). *구현: `session_manager.create_session` → `_prepare_persona`(I/O 풀)·`_prepare_idle`(GPU 큐), `CallStatusScreen`, `hooks/useSessionPrep`*
 - FR-3. 대화 내역으로 통화용 시스템 프롬프트(페르소나)를 만든다 — 분석 성공 시 동적 프롬프트(FR-34), 실패 시 정적 프롬프트(FR-35). *구현: `persona.resolve_persona` → `build_call_persona_prompt` / `build_persona`*
 - FR-4. 시작 화면에 키 입력란을 두지 않는다. 대신 "대화 내역·메시지가 Google Gemini로 전송됨"을 고지한다(DR-1). *구현: `SetupPage.tsx` 고지 문구* (D22에서 BYOK 입력 제거)
@@ -65,13 +65,13 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - FR-8. 모든 키가 실패하면 사용자 친화 오류("잠시 후 다시 말씀해 주세요" 등)를 `job.error` → `/api/status`·WS로 전달한다. *구현: `llm.LLMError`, `session_manager._run_pipeline`*
 
 ### 4.3 음성·영상 파이프라인
-- FR-9. 응답 텍스트를 업로드한 목소리로 클로닝 합성한다(XTTS v2, 화자 임베딩 캐시). *구현: `tts.synthesize_voice`, `get_speaker_latents`*
-- FR-10. 합성 음성으로 사진을 말하는 영상으로 만든다(SadTalker full 모드, H.264 재인코딩). *구현: `avatar.animate_avatar`, `media.transcode_to_h264`*
+- FR-9. 응답 텍스트를 업로드한 목소리로 클로닝 합성한다(XTTS v2, 화자 임베딩 LRU 캐시 8). 합성 전 이모지·마크다운·"ㅋㅋ"(→ "하하")·"ㅠㅠ"를 정리하고(화면 텍스트는 그대로), 합성 후 앞뒤 무음 정리·피크 −1dBFS·페이드·PCM_16으로 내보낸다. 말 속도는 `TTS_SPEED`(기본 1.0)(§D25). *구현: `tts.synthesize_voice`, `get_speaker_latents`*
+- FR-10. 합성 음성으로 사진을 말하는 영상으로 만든다(SadTalker full 모드, batch 2, 소스 3DMM LRU 캐시 8, H.264 crf 20·짝수 해상도 재인코딩, §D25). 서버 시작 시 TTS·SadTalker를 미리 올려 첫 통화가 모델 로딩을 기다리지 않는다. *구현: `avatar.animate_avatar`, `media.transcode_to_h264`*
 - FR-11. LLM→TTS→SadTalker를 단일 백그라운드 작업으로 직렬 실행하고(GPU `max_workers=1`) 상태를 `pending→processing→done|error`로 관리한다. *구현: `pipeline.run_turn`, `session_manager._run_pipeline`*
 
 ### 4.4 실시간 통화 화면
-- FR-12. idle 영상을 더블 버퍼로 끊김 없이 순환 재생한다. *구현: `components/VideoStage`*
-- FR-13. 작업이 끝나면 응답 영상을 재생하고 음성은 Web Audio로 동기 재생한다. idle ↔ 응답 전환은 300ms 크로스페이드이고, 응답 영상이 재생되지 않으면 안내 후 idle로 돌아간다(멈춤 없음, §D24). *구현: `VideoStage.playResponse`, `hooks/useWebAudio`*
+- FR-12. idle 영상(2개, 정방향 + 역방향 팰린드롬이라 반복해도 경계가 이어짐, §D25)을 더블 버퍼로 끊김 없이 순환 재생한다. *구현: `components/VideoStage`*
+- FR-13. 작업이 끝나면 응답 영상을 재생하고 음성은 Web Audio로 동기 재생한다. 음성은 미리 디코드해 두었다가 영상이 실제로 흐르기 시작하는 `playing` 시점에 시작한다(입 모양과 싱크, §D25). idle ↔ 응답 전환은 300ms 크로스페이드이고, 응답 영상이 재생되지 않으면 안내 후 idle로 돌아간다(멈춤 없음, §D24). *구현: `VideoStage.playResponse`, `hooks/useWebAudio`*
 - FR-14. WebSocket으로 작업 단계(`job_stage` llm → tts → video)와 완료를 받고, 소켓이 열려 있지 않으면 폴링(1.5s)으로 폴백한다(열려 있어도 5s 안전 폴링, §D23). 상태 문구가 "생각하고 있어요 → 목소리를 만들고 있어요 → 얼굴 영상을 만들고 있어요 → 말하는 중"으로 바뀌고, 응답 텍스트는 tts 단계에서 먼저 대화창에 보인다(§D24). 메시지는 500자까지. *구현: `lib/ws.ts`, `hooks/useSessionSocket`·`useJobRunner`, `server.py /ws`*
 - FR-15. 영상은 항상 muted 자동재생, AudioContext는 사용자 제스처 안에서 unlock한다(모바일 autoplay 정책). *구현: `useWebAudio.ensureAudioContext`*
 - FR-16. 대화 기록을 표시하고 세션 history를 불러온다. 응답 작업이 실패하면 서버가 그 턴의 history를 되돌리고, 실패한 말풍선에 "↻ 다시 보내기"를 단다(먼저 보인 응답 텍스트는 지운다, §D24). 세션이 없거나 만료되면 "통화가 끝났어요" + "처음으로" 화면을 보여 준다. *구현: `CallPage`, `ChatLog`, `GET /api/history`*

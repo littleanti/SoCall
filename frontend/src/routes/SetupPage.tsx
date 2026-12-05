@@ -165,12 +165,12 @@ export default function SetupPage() {
 
         {/* 목소리 샘플 */}
         <div className="rounded-2xl bg-white border border-slate-200 p-4 shadow-soft-sm space-y-3">
-          <span className="block text-xs font-semibold uppercase tracking-wide text-slate-400">목소리 샘플 (wav/mp3)</span>
+          <span className="block text-xs font-semibold uppercase tracking-wide text-slate-400">목소리 샘플 (wav·mp3·m4a 등)</span>
           <label className="flex items-center justify-center gap-2 min-h-12 rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 text-slate-400 text-sm font-medium cursor-pointer hover:border-indigo-300 hover:text-indigo-500 transition-colors px-3">
             <input
               ref={audioInputRef}
               type="file"
-              accept="audio/wav,audio/mp3,audio/mpeg"
+              accept="audio/*"
               hidden
               onChange={(e) => onAudioChange(e.target.files?.[0] ?? null)}
             />

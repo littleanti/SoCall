@@ -22,7 +22,7 @@
 | M9 | Gemini 단일 + 서버 키 풀 로테이션 | ✅ 완료 (2026-12-05) | D22 |
 | M10 | 코드 리팩토링 + 결함 수정 | ✅ 완료 (2026-12-05) | D23 |
 | M11 | UX 개선 | ✅ | D24 |
-| M12 | 영상/음성 알고리즘 개선 | 예정 | D25 |
+| M12 | 영상/음성 알고리즘 개선 | ✅ | D25 |
 | — | 유지보수 (SadTalker full·H.264, 로고, SetupPage 피드백) | ✅ | D13, D17, D18 |
 
 ## M00 — 프로토타입 → FastAPI 이전 ✅ 완료 (2026-06-08)
@@ -92,7 +92,13 @@
 - [x] 11f D23 리뷰 반영 — 청크 업로드 413, `/media` 화이트리스트(`ref_audio.wav` 비공개), WS 4404·만료 시 close, touch 락, 세션 바뀌면 CallPage 재마운트
 - [x] 11g 검증 — unittest 40, build, live API E2E, Playwright(준비 → idle, 단계 문구, 다시 보내기, 만료 화면)
 
-## M12 — 영상/음성 알고리즘 개선 (예정 — LOG D25)
+## M12 — 영상/음성 알고리즘 개선 ✅ 완료 (2026-12-05)
+- [x] 12a 입력 정규화 — 사진(EXIF·RGB·≤1024·짝수), 목소리(ffmpeg 디코드·하이패스·무음 제거·정규화·≤30s·<3s 오류), `audio/*` 수용
+- [x] 12b TTS — 텍스트 정규화, 후처리(트림·−1dBFS·페이드·PCM_16), `TTS_SPEED`(기본 1.0)
+- [x] 12c 캐시 LRU(8) — 화자 임베딩·소스 3DMM
+- [x] 12d idle 팰린드롬 루프 + `IDLE_VIDEO_COUNT` 2, SadTalker batch 2·enhancer 구성값, transcode 짝수 scale·crf
+- [x] 12e 시작 워밍업 + 프론트 A/V 싱크(선디코드 → `playing`에서 시작)
+- [x] 12f 검증 — unittest 58, build, live E2E(준비 warm 25.7s · 턴 43.9s, D24 53.1s · 70.7s 대비), 브라우저 재생
 
 ## 검증 기준 (PRD Acceptance 매핑)
 - A1~A3 LLM 경로 → M5 live(§5a) · A4 모바일 재생 → §5b · A5 딥링크/WS → §5c

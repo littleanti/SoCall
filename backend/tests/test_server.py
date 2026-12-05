@@ -5,6 +5,7 @@
 
 import asyncio
 import os
+
 import shutil
 import sys
 import tempfile
@@ -18,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from fastapi.testclient import TestClient  # noqa: E402
 
 import server  # noqa: E402
+server.WARMUP_ON_START = False  # lifespan 이 TTS·SadTalker 를 올리지 않게 (LOG D25)
 import session_manager  # noqa: E402
 from avatar import FaceNotFoundError  # noqa: E402
 from persona import PersonaResult  # noqa: E402
@@ -159,7 +161,12 @@ class CreateSessionTests(TempDirCase):
         server.manager._sessions.clear()
 
     def _patches(self, idle):
+        def save(data, dst, *a, **k):  # 입력 정규화(test_media 에서 검증)는 원본 저장으로 대체
+            with open(dst, "wb") as f:
+                f.write(data)
         return (mock.patch.object(session_manager, "SESSION_DIR", self.tmp),
+                mock.patch.object(session_manager, "prepare_source_image", side_effect=save),
+                mock.patch.object(session_manager, "prepare_reference_audio", side_effect=save),
                 mock.patch.object(session_manager, "resolve_persona",
                                   return_value=PersonaResult("동적", {"speech_level": "반말"}, None, True)),
                 mock.patch.object(session_manager, "generate_idle_videos", side_effect=idle))
@@ -182,8 +189,8 @@ class CreateSessionTests(TempDirCase):
                 on_video(k)
             return [os.path.join(out, f"idle_{k}.mp4") for k in range(count)]
 
-        a, b, c = self._patches(idle)
-        with a, b, c, TestClient(server.app) as client:
+        a, b, c, d, e = self._patches(idle)
+        with a, b, c, d, e, TestClient(server.app) as client:
             r = client.post("/api/session", files=self.FILES, data={"chat_history": "대화", "name": "엄마"})
             self.assertEqual(r.status_code, 200)
             sid = r.json()["session_id"]
@@ -207,8 +214,8 @@ class CreateSessionTests(TempDirCase):
         def idle(*a, **k):
             raise FaceNotFoundError("사진에서 얼굴을 찾지 못했어요.")
 
-        a, b, c = self._patches(idle)
-        with a, b, c, TestClient(server.app) as client:
+        a, b, c, d, e = self._patches(idle)
+        with a, b, c, d, e, TestClient(server.app) as client:
             sid = client.post("/api/session", files=self.FILES, data={"chat_history": "대화"}).json()["session_id"]
             body = self._wait_state(client, sid, "error")
         self.assertIn("얼굴", body["error"])
