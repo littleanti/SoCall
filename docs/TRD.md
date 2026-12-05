@@ -9,7 +9,7 @@
 ┌──────────────── 브라우저 (모바일 React SPA, frontend/) ────────────────┐
 │ main.tsx → GuestProvider → App.tsx (게스트 게이트 + 라우트 6개, D26)     │
 │   ├ routes/Welcome · Home(연락처) · NewContact(4단계) · Contact · Settings │
-│   └ routes/CallPage.tsx   통화 화면 조립 (VideoStage·ChatLog·VoicePanel) │
+│   └ routes/CallPage.tsx   통화 화면 조립 (VideoStage·CallCaptions·Controls) │
 │ hooks/ useGuest · useCallContact · useJobRunner · useVoiceInput · …     │
 │ lib/api.ts · lib/ws.ts · lib/speech.ts · lib/chatFile.ts · fontScale    │
 └──────────────┬───────────────────────────────────────────────────────┘
@@ -202,11 +202,12 @@ frontend/src/
 ├── main.tsx · App.tsx · index.css
 ├── lib/ api.ts · ws.ts · speech.ts · chatFile.ts · fontScale.ts · format.ts
 ├── hooks/ useGuest.tsx · useCallContact.ts · useTwoStep.ts · useSessionSocket.ts · useSessionPrep.ts · useJobRunner.ts · useVoiceInput.ts · useWebAudio.ts
-├── components/ PageHeader.tsx · ContactAvatar.tsx · icons.tsx · CallStatusScreen.tsx · VideoStage.tsx · ChatLog.tsx · VoicePanel.tsx · TextInputBar.tsx · Toast.tsx
+├── components/ PageHeader.tsx · ContactAvatar.tsx · icons.tsx · CallStatusScreen.tsx · VideoStage.tsx · CallCaptions.tsx · CallControls.tsx · HistorySheet.tsx · ChatLog.tsx · TextInputBar.tsx · Toast.tsx
 ├── routes/ WelcomePage.tsx · HomePage.tsx · NewContactPage.tsx · ContactPage.tsx · SettingsPage.tsx · CallPage.tsx
 └── types/ speech.d.ts
 ```
 - 게스트 게이트(`App.tsx`): `useGuest().status` — `loading`(스플래시) · `offline`("다시 시도") · `none`(→ `/welcome`) · `guest`(`/welcome`이면 → `/`). 다른 요청이 401을 받으면 `markGone()`으로 `none`(→ 시작 화면).
+- 키보드(D28): `index.html` viewport `interactive-widget=resizes-content` — Android Chrome에서 가상 키보드가 열리면 레이아웃 높이(`dvh`)가 줄어 통화 화면 입력창·마법사 하단 고정 버튼이 키보드 위에 남는다. iOS Safari는 무시(화면을 밀어 올림), 데스크톱은 영향 없음.
 - 글자 크기(`lib/fontScale.ts`): `<html>` font-size 100·112.5·125%(rem 기반 Tailwind 전체가 함께 커짐), `localStorage socall.fontScale`, `main.tsx`가 첫 렌더 전에 적용.
 - 2단계 확인(`hooks/useTwoStep`): 첫 탭은 "한 번 더 누르면 …", 3초 안에 다시 누르면 실행 — 연락처 삭제·모두 지우기(통화 종료는 CallPage 자체 구현).
 - 준비 진행: 홈·프로필은 준비 중 연락처가 있으면 3초 폴링, 통화 화면은 §5.4.
@@ -228,6 +229,7 @@ frontend/src/
 ### 5.4 CallPage 상태머신 (LOG D23 분해, D24 준비·단계·재전송)
 - 준비: `useSessionPrep` phase `loading → preparing → ready | error | missing`. ready 전에는 `CallStatusScreen`("○○에게 전화 거는 중...", 사진은 세션 존재가 확인된 preparing·error에서만 요청, 펄스·"얼굴을 준비하고 있어요 (k/N)"·경과 초, 기다리는 동안 빨간 "끊기"(준비는 연락처에서 계속), 끝 상태면 "홈으로" — D26). 상태는 GET + 2s 폴링(WS가 붙기 전 전이를 놓치지 않게)과 WS `session_state`를 함께 받고, 끝난 phase는 덮어쓰지 않는다. 404 → missing("통화가 끝났어요").
 - 통화: `IDLE ⇄ WAITING(llm → tts → video 문구) → PLAYING → IDLE` (음성: `LISTENING → WAITING → PLAYING → LISTENING`). tts 단계에서 응답 말풍선을 먼저 띄우고, 실패하면 그 말풍선을 지우고 사용자 말풍선을 `failed`로 표시("↻ 다시 보내기" — 같은 말풍선으로 재전송), 상태 문구는 2.5초 뒤 음성 재청취가 덮는다. 통화 종료는 2단계(3초).
+- 화면(D28 — 영상통화형): 영상이 화면 전체(`absolute inset-0`, 검은 바탕 위 `max-w-lg`), 위 오버레이(이름·통화 시간·상태·자막 끄기/켜기 `localStorage socall.captions`) 바로 아래에 마지막 대화 자막 `CallCaptions`(입을 가리지 않게 위, 높이 560px 이하면 응답 1줄·내 말 줄 생략, 응답을 누르면 대화 기록), 아래 오버레이(종료 확인 띠 → 글자 모드에서만 `TextInputBar` → 버튼 줄 `CallControls`)를 겹친다. "글자"는 `flushSync`로 입력창을 그린 뒤 같은 클릭 안에서 `focus()`(iOS), 휴대폰은 보낸 뒤 `blur()`. 버튼 줄은 높이 500px 이하에서 48px·라벨 숨김. 토스트는 `--toast-bottom`(아래 오버레이 높이 + 8px)로 버튼 위에, `HistorySheet`는 네이티브 `<dialog>.showModal()`. 지난 대화는 `HistorySheet`(하단 시트 70%). `VideoStage`는 보이는 비율 min(화면비/영상비, 영상비/화면비)이 0.6 미만이면(`cover`로 40% 넘게 잘림) `contain`으로 바꾸고(ResizeObserver·`loadedmetadata`), 응답 대기 3-dot 전체 오버레이는 없앤다. viewport `interactive-widget=resizes-content`.
 - 화면(D26): 전체 높이(`h-dvh`, 전역 헤더 없음), 상단 바에 상대 이름(`contact_name`)·통화 시간(`clock`, ready 순간부터). 끝내면 `navigate('/')` + 토스트 "통화를 마쳤어요 · m분 s초"(연결된 통화만).
 - `App.tsx`는 `<CallPage key={sessionId}/>`로 세션이 바뀌면 다시 마운트한다(이전 세션의 idle·대화가 섞이지 않게).
 - `CallPage`는 화면 상태(status·loading·sending·messages·input)와 조각 연결만 맡는다:
@@ -239,7 +241,7 @@ frontend/src/
 | `hooks/useWebAudio` | 응답 음성 `decodeAudioData` 재생, AudioContext는 제스처 안 동기 unlock |
 | `hooks/useJobRunner` | `submit`→`POST /api/message`→WS `job_stage`(중복 단계 무시)·`job_complete`. `busy`는 전송부터 재생 종료 `finish()`까지(job_id 받기 전 구간 포함 — 이중 전송 창 제거). WS 미연결 1.5s 폴링, 연결 중에도 5s 안전 폴링(재연결 사이 유실 대비). job_id보다 먼저 온 완료 메시지는 보관 후 매칭(즉시 실패 경합) |
 | `hooks/useVoiceInput` | §11 반-이중 루프·B1~B5, `resume()`은 응답 종료·작업 오류 뒤 음성 모드면 다시 청취 |
-| `ChatLog` · `VoicePanel`(+`ModeToggle`·`InsecureContextNotice`) · `TextInputBar`(`maxLength=500`) | 표시 전용 |
+| `CallCaptions`(`lastExchange`) · `CallControls`(+`InsecureContextNotice`) · `HistorySheet`(+`ChatLog`) · `TextInputBar`(forwardRef, `maxLength=500`) | 표시 전용 (D28, `VoicePanel`·`ModeToggle` 삭제) |
 - 응답 영상 muted + Web Audio. 음성은 `useWebAudio.loadAudio`(15s 제한)로 디코드하는 동안 영상도 병렬로 로딩하고(`playResponse(url, onReady, gate)`), 둘 다 준비되면 `play()` → `playing` 이벤트에서 `playBuffer`로 시작한다(LOG D25 — 예전엔 `canplay` 뒤에야 fetch·디코드를 시작해 소리가 늦었다). 대기 중 `canplay`·`playing` 리스너는 턴이 끝나거나 실패하면 떼어 낸다. 콜백은 ref 미러(재연결·재생성 없음).
 
 ## 6. 배포 / 서버 / CORS

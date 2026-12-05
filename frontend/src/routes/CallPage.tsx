@@ -8,19 +8,25 @@
 // - hooks/useJobRunner      POST /api/message → 단계·완료 (+ 폴링 안전망), busy 판단
 // - hooks/useVoiceInput     Web Speech 반-이중 루프 (B1~B5)
 // - hooks/useWebAudio       응답 음성 재생 (AudioContext 는 제스처 안에서 동기 unlock)
-// - components/VideoStage   idle 더블 버퍼 + 응답 영상 크로스페이드
+// - components/VideoStage   idle 더블 버퍼 + 응답 영상 크로스페이드 (화면 전체)
+// 화면(LOG D28 — 영상통화형): 영상이 화면 전체, 위에 이름·시간·상태·자막 켬/끔 → 마지막 대화 자막(CallCaptions),
+// 아래에 글자 모드에서만 입력창 → 버튼 줄(CallControls). 지난 대화는 "대화 기록" 시트(HistorySheet)에서만.
+// 자막을 위에 두는 이유: 세로 사진을 화면 높이에 맞추면 입이 화면 60~70% 높이에 와서, 아래 자막은 입을 가린다(FaceTime도 위).
 // 이 파일은 화면 상태(status·loading·sending·messages·input)와 각 조각의 연결만 맡는다.
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { flushSync } from 'react-dom';
 import { useNavigate, useParams } from 'react-router-dom';
 import * as api from '@/lib/api';
 import { getSpeechSupport } from '@/lib/speech';
 import { clock, spokenDuration } from '@/lib/format';
 import { useToast } from '@/components/Toast';
 import VideoStage, { type VideoStageHandle } from '@/components/VideoStage';
-import ChatLog, { type ChatMessage } from '@/components/ChatLog';
+import type { ChatMessage } from '@/components/ChatLog';
 import CallStatusScreen from '@/components/CallStatusScreen';
-import VoicePanel, { InsecureContextNotice, ModeToggle } from '@/components/VoicePanel';
+import CallControls, { InsecureContextNotice } from '@/components/CallControls';
+import CallCaptions from '@/components/CallCaptions';
+import HistorySheet from '@/components/HistorySheet';
 import TextInputBar from '@/components/TextInputBar';
 import { useWebAudio } from '@/hooks/useWebAudio';
 import { useJobRunner } from '@/hooks/useJobRunner';
@@ -37,6 +43,15 @@ const STAGE_STATUS: Record<string, string> = {
 };
 const END_CONFIRM_MS = 3000;
 const RESUME_AFTER_ERROR_MS = 2500;
+const CAPTIONS_KEY = 'socall.captions'; // 'off' 면 대화 자막을 숨긴다(LOG D28)
+
+function loadCaptionsOn(): boolean {
+  try {
+    return localStorage.getItem(CAPTIONS_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
 
 export default function CallPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
@@ -49,6 +64,10 @@ export default function CallPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [confirmEnd, setConfirmEnd] = useState(false);
+  const [captionsOn, setCaptionsOn] = useState(loadCaptionsOn);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const bottomRef = useRef<HTMLDivElement>(null); // 아래 오버레이 — 토스트를 그 위에 띄운다
 
   const speechSupport = getSpeechSupport(); // 'ok' | 'insecure-context' | 'no-api' (B3)
   const speechSupported = speechSupport === 'ok';
@@ -105,9 +124,7 @@ export default function CallPage() {
       // 서버가 이 턴의 history 를 되돌렸다 → 먼저 보인 응답은 지우고 내 말풍선에 "다시 보내기".
       if (turn) {
         setMessages((cur) =>
-          cur
-            .filter((m) => m.id !== turn.replyId)
-            .map((m) => (m.id === turn.userId ? { ...m, failed: true } : m)),
+          cur.filter((m) => m.id !== turn.replyId).map((m) => (m.id === turn.userId ? { ...m, failed: true } : m)),
         );
       }
       setStatus('오류: ' + (errText || '알 수 없는 오류'));
@@ -141,7 +158,11 @@ export default function CallPage() {
       let userId: number;
       if (retryId !== undefined) {
         userId = retryId;
-        setMessages((cur) => cur.map((m) => (m.id === retryId ? { ...m, failed: false } : m)));
+        // 지금 다시 보낸 말이므로 맨 아래로 옮긴다 — 자막의 "마지막 대화"가 이 턴과 짝이 맞게(리뷰 D28)
+        setMessages((cur) => {
+          const m = cur.find((x) => x.id === retryId);
+          return m ? [...cur.filter((x) => x.id !== retryId), { ...m, failed: false }] : cur;
+        });
       } else {
         userId = appendMessage('user', text);
         setInput('');
@@ -166,6 +187,8 @@ export default function CallPage() {
     (e: FormEvent) => {
       e.preventDefault();
       submitText(input);
+      // 휴대폰은 보내면 키보드를 내려 얼굴이 다시 보이게 한다(데스크톱은 이어서 쓰도록 포커스 유지).
+      if (window.matchMedia?.('(pointer: coarse)').matches) inputRef.current?.blur();
     },
     [input, submitText],
   );
@@ -198,6 +221,26 @@ export default function CallPage() {
     audio.ensureAudioContext();
     voice.enableVoice();
   }, [audio, voice]);
+
+  // 글자 모드 = 입력창을 띄우고 바로 포커스. 입력창이 이 클릭 안에서 그려지도록 flushSync —
+  // iOS 는 사용자 제스처 안에서 focus() 해야 키보드가 열린다. 이미 글자 모드면 포커스만(상태 문구를 덮지 않게).
+  const enableTextMode = useCallback(() => {
+    if (voice.inputMode !== 'text') flushSync(() => voice.enableText());
+    inputRef.current?.focus();
+  }, [voice]);
+
+  const toggleCaptions = useCallback(() => {
+    const next = !captionsOn;
+    setCaptionsOn(next);
+    try {
+      localStorage.setItem(CAPTIONS_KEY, next ? 'on' : 'off');
+    } catch {
+      // 저장 불가(사생활 보호 모드 등)는 이번 통화에만 적용
+    }
+  }, [captionsOn]);
+
+  const openHistory = useCallback(() => setHistoryOpen(true), []);
+  const closeHistory = useCallback(() => setHistoryOpen(false), []);
 
   // 준비가 끝나면 idle 로드 + history (VideoStage 는 ready 일 때만 마운트된다)
   const ready = prep.phase === 'ready';
@@ -247,8 +290,26 @@ export default function CallPage() {
   useEffect(() => {
     if (!ready) return;
     connectedAtRef.current = Date.now();
-    const id = setInterval(() => setElapsed(Math.floor((Date.now() - (connectedAtRef.current ?? Date.now())) / 1000)), 1000);
+    const id = setInterval(
+      () => setElapsed(Math.floor((Date.now() - (connectedAtRef.current ?? Date.now())) / 1000)),
+      1000,
+    );
     return () => clearInterval(id);
+  }, [ready]);
+
+  // 토스트가 종료·대화 기록 버튼을 가리지 않게 아래 오버레이 높이만큼 띄운다(--toast-bottom, 리뷰 D28).
+  useEffect(() => {
+    const el = bottomRef.current;
+    if (!ready || !el) return;
+    const root = document.documentElement;
+    const apply = () => root.style.setProperty('--toast-bottom', `${el.offsetHeight + 8}px`);
+    apply();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(apply) : null;
+    ro?.observe(el);
+    return () => {
+      ro?.disconnect();
+      root.style.removeProperty('--toast-bottom');
+    };
   }, [ready]);
 
   // 세션이 없으면 WS 재연결을 멈춘다.
@@ -276,7 +337,8 @@ export default function CallPage() {
     jobs.close();
     socket.close();
     const startedAt = connectedAtRef.current;
-    if (startedAt !== null) pushToast(`통화를 마쳤어요 · ${spokenDuration(Math.floor((Date.now() - startedAt) / 1000))}`, 'info');
+    if (startedAt !== null)
+      pushToast(`통화를 마쳤어요 · ${spokenDuration(Math.floor((Date.now() - startedAt) / 1000))}`, 'info');
     navigate('/');
   }, [audio, voice, jobs, socket, navigate, pushToast]);
 
@@ -292,58 +354,96 @@ export default function CallPage() {
     return <CallStatusScreen phase={prep.phase} sessionId={sessionId ?? ''} info={prep.info} onHome={goHome} />;
   }
 
+  const showInput = !speechSupported || voice.inputMode === 'text';
+
   return (
-    <section className="flex flex-col h-dvh max-w-lg mx-auto w-full">
-      {/* 상단 — 누구와 · 통화 시간 (영상통화 앱의 통화 중 표시) */}
-      <div className="flex items-center justify-between gap-3 px-4 h-12 flex-shrink-0 bg-slate-900 text-white">
-        <span className="text-lg font-semibold truncate">{prep.info?.contact_name || '영상통화'}</span>
-        <span className="text-lg tabular-nums text-white/80" aria-label={`통화 시간 ${spokenDuration(elapsed)}`}>
-          {clock(elapsed)}
-        </span>
-      </div>
-      <VideoStage
-        ref={stageRef}
-        loading={loading}
-        onResponseEnded={handleResponseEnded}
-        onResponseError={handleResponseError}
-      />
+    <div className="h-dvh bg-black">
+      <section className="relative h-full max-w-lg mx-auto w-full overflow-hidden text-white">
+        {/* 영상 — 화면 전체 */}
+        <VideoStage ref={stageRef} onResponseEnded={handleResponseEnded} onResponseError={handleResponseError} />
 
-      {/* 상태 바 */}
-      <div
-        className="flex items-center gap-2 px-4 py-2.5 bg-white border-t border-slate-200 text-base text-slate-700"
-        aria-live="polite"
-      >
-        <span className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${loading ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400'}`} />
-        <span className="truncate">{status}</span>
-      </div>
+        {/* 위 — 누구와 · 통화 시간 · 상태 · 자막 켬/끔 → 마지막 대화 자막(이마·머리 쪽이라 눈·입을 가리지 않는다) */}
+        <div className="absolute inset-x-0 top-0 z-10 flex flex-col gap-3">
+          {/* 그라데이션은 머리말 내용과 함께 자란다(노치·큰 글씨 — 리뷰 D28) */}
+          <div className="px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-6 bg-gradient-to-b from-black/70 via-black/40 to-transparent">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xl font-semibold truncate [text-shadow:0_1px_3px_rgb(0_0_0/0.8)]">
+                {prep.info?.contact_name || '영상통화'}
+              </span>
+              <span
+                role="timer"
+                className="text-lg tabular-nums text-white/90 [text-shadow:0_1px_3px_rgb(0_0_0/0.8)]"
+                aria-label={`통화 시간 ${spokenDuration(elapsed)}`}
+              >
+                {clock(elapsed)}
+              </span>
+            </div>
+            <div className="mt-1.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0 text-base text-white/90" aria-live="polite">
+                <span
+                  className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${loading ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400'}`}
+                />
+                <span className="truncate [text-shadow:0_1px_3px_rgb(0_0_0/0.8)]">{status}</span>
+              </div>
+              <button
+                type="button"
+                onClick={toggleCaptions}
+                className="flex-shrink-0 min-h-11 px-4 rounded-full text-base font-medium bg-black/40 backdrop-blur-sm hover:bg-black/55 [text-shadow:0_1px_2px_rgb(0_0_0/0.6)]"
+              >
+                {captionsOn ? '자막 끄기' : '자막 켜기'}
+              </button>
+            </div>
+          </div>
+          <CallCaptions
+            messages={messages}
+            showConversation={captionsOn}
+            interimText={voice.inputMode === 'voice' ? voice.interimText : ''}
+            hint={voice.inputMode === 'voice' ? voice.voiceHint : null}
+            listening={voice.inputMode === 'voice' && voice.listening}
+            waiting={loading}
+            onRetry={handleRetry}
+            retryDisabled={sending}
+            onOpenHistory={openHistory}
+          />
+        </div>
 
-      <ChatLog messages={messages} onRetry={handleRetry} retryDisabled={sending} />
-
-      {/* 음성 미지원 브라우저에서는 토글 숨김(텍스트 고정) */}
-      {speechSupported && (
-        <ModeToggle mode={voice.inputMode} onVoice={enableVoiceMode} onText={voice.enableText} />
-      )}
-      {speechSupport === 'insecure-context' && <InsecureContextNotice />}
-
-      {speechSupported && voice.inputMode === 'voice' ? (
-        <VoicePanel listening={voice.listening} interimText={voice.interimText} voiceHint={voice.voiceHint} />
-      ) : (
-        <TextInputBar value={input} onChange={setInput} onSubmit={handleSend} disabled={sending} />
-      )}
-
-      {/* 통화 종료 (2단계 확인) */}
-      <div className="px-4 pb-4 bg-white">
-        <button
-          type="button"
-          onClick={handleEndCall}
-          aria-label={confirmEnd ? '한 번 더 누르면 통화가 끝나요' : '통화 종료'}
-          className={`w-full min-h-14 rounded-full text-white font-semibold text-lg transition-colors ${
-            confirmEnd ? 'bg-red-700 animate-pulse' : 'bg-red-500 hover:bg-red-600'
-          }`}
+        {/* 아래 — 종료 확인 · (글자 모드) 입력창 · 버튼 줄 */}
+        <div
+          ref={bottomRef}
+          className="absolute inset-x-0 bottom-0 z-10 flex flex-col gap-3 pt-10 pb-[max(1rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/60 via-black/25 to-transparent"
         >
-          {confirmEnd ? '한 번 더 누르면 통화가 끝나요' : '통화 종료'}
-        </button>
-      </div>
-    </section>
+          {/* 늘 붙어 있는 알림 영역 — 문구가 바뀔 때 화면 낭독기가 읽는다(리뷰 D28) */}
+          <p
+            role="status"
+            className={
+              confirmEnd
+                ? 'mx-4 rounded-full bg-red-600 px-4 py-2 text-center text-base font-semibold'
+                : 'sr-only'
+            }
+          >
+            {confirmEnd ? '한 번 더 누르면 통화가 끝나요' : ''}
+          </p>
+          {speechSupport === 'insecure-context' && <InsecureContextNotice />}
+          {showInput && (
+            <TextInputBar ref={inputRef} value={input} onChange={setInput} onSubmit={handleSend} disabled={sending} />
+          )}
+          <CallControls
+            speechSupported={speechSupported}
+            mode={voice.inputMode}
+            listening={voice.listening}
+            confirmEnd={confirmEnd}
+            historyOpen={historyOpen}
+            onVoice={enableVoiceMode}
+            onText={enableTextMode}
+            onHistory={openHistory}
+            onEnd={handleEndCall}
+          />
+        </div>
+
+        {historyOpen && (
+          <HistorySheet messages={messages} onRetry={handleRetry} retryDisabled={sending} onClose={closeHistory} />
+        )}
+      </section>
+    </div>
   );
 }

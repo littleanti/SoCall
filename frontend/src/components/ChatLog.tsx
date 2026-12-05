@@ -1,4 +1,5 @@
 // 통화 중 대화 기록 — 새 메시지마다 맨 아래로 스크롤. 실패한 내 메시지에는 "다시 보내기" (LOG D24).
+// D28부터 "대화 기록" 시트(HistorySheet) 안에서만 보인다 — 높이는 부모가 정한다(className).
 
 import { useEffect, useRef } from 'react';
 
@@ -14,9 +15,10 @@ interface Props {
   messages: ChatMessage[];
   onRetry: (id: number) => void;
   retryDisabled: boolean;
+  className?: string;
 }
 
-export default function ChatLog({ messages, onRetry, retryDisabled }: Props) {
+export default function ChatLog({ messages, onRetry, retryDisabled, className = '' }: Props) {
   const areaRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -27,13 +29,15 @@ export default function ChatLog({ messages, onRetry, retryDisabled }: Props) {
   return (
     <div
       ref={areaRef}
-      className="flex flex-col gap-2.5 px-4 py-3 bg-slate-50 overflow-y-auto scrollbar-thin"
-      style={{ maxHeight: '30vh' }}
+      className={`flex flex-col gap-3 px-4 py-4 bg-slate-50 overflow-y-auto scrollbar-thin ${className}`}
     >
       {messages.map((m) => (
-        <div key={m.id} className={`flex flex-col max-w-[85%] ${m.role === 'user' ? 'self-end items-end' : 'self-start'}`}>
+        <div
+          key={m.id}
+          className={`flex flex-col max-w-[85%] ${m.role === 'user' ? 'self-end items-end' : 'self-start'}`}
+        >
           <div
-            className={`px-4 py-2.5 rounded-2xl text-base leading-relaxed break-words ${
+            className={`px-4 py-2.5 rounded-2xl text-lg leading-relaxed break-words ${
               m.role === 'user'
                 ? `bg-indigo-600 text-white rounded-br-md ${m.failed ? 'opacity-60' : ''}`
                 : 'bg-white text-slate-800 border border-slate-200 rounded-bl-md'

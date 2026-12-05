@@ -3,6 +3,47 @@
 > 작성 규칙은 루트 [`CLAUDE.md`](../CLAUDE.md) GR-1을 따른다. 최신 항목이 맨 위, `Dn`은 이 파일 안에서만 통용되는 일련번호다.
 > 헤더: 미푸시 `## [Unreleased] — <작업일> · Dn. 제목` → 푸시 `## [<푸시일>] — Dn. 제목` (작업일이 푸시일과 다르면 `— <작업일> ·`를 남긴다).
 
+## [2026-12-05] — D28. 통화 화면 영상통화형 레이아웃 — 얼굴 전체 화면 + 마지막 대화 자막 + 필요할 때만 입력창·대화 기록 [feat]
+- 상태: 완료(실기기 미검증)
+- 배경: 사용자 요청(2026-12-05) "텍스트 창이 얼굴을 다 가려버려. 어떻게 UI UX를 짜야 화상대화 처럼 보일까? 필요할때만 텍스트창이 보이거나 마지막 대화만 보이거나 등등 고려해볼래?" 지금 통화 화면은 영상 아래로 상태 바·대화 기록(최대 30vh)·모드 토글·마이크 패널(약 140px)·종료 버튼이 세로로 쌓여, 휴대폰에서는 영상이 화면의 절반도 안 되고 `object-cover`로 얼굴이 잘린다.
+- 조사(웹 검색, `WIREFRAMES.md` §1 추가 행): 영상통화 앱은 상대 영상을 **전체 화면**에 깔고 조작을 그 위에 겹친다(Android 몰입형 콘텐츠 가이드·WhatsApp 전체 화면 통화). 자막은 영상 위 검은 말풍선(흰 글씨)으로 하단 버튼 줄 **위에** 둔다(Google Meet), FaceTime Live Captions는 말한 사람을 붙여 짧게 보여 준다. FaceTime·Zoom은 화면을 탭하면 버튼이 숨는다 — 어르신은 버튼이 사라지면 되돌리는 법을 모르고 종료 버튼을 잃으므로 **채택하지 않는다**(대신 자막 켬/끔).
+- 범위(프론트만, 백엔드·API 변경 없음):
+  1. 영상 전체 화면 — 통화 화면을 세로로 쪼개지 않고 영상(`absolute inset-0`) 위에 상단·하단 오버레이를 겹친다. 사진 비율이 화면과 많이 달라 `cover`로 40% 넘게 잘리면 `contain`(얼굴이 잘리지 않게, 남는 곳은 검정).
+  2. 상단 오버레이(위→아래 어두운 그라데이션): 이름·통화 시간, 상태 점 + 문구("생각하고 있어요..." 등), "자막 켬/끔" 토글(`localStorage socall.captions`).
+  3. 자막 = 마지막 대화만 — 버튼 줄 위 반투명 검은 상자: 내 말 1줄(흐리게) + 상대 응답 최대 3줄. 말하는 중엔 인식 중 텍스트, 응답 준비 중엔 3-dot, 실패한 내 말엔 "↻ 다시 보내기", 마이크 안내(`voiceHint`)는 노란 글씨. 자막을 끄면 대화 자막만 숨긴다(인식 중 텍스트·안내·다시 보내기는 내가 해야 할 일이라 남긴다).
+  4. 하단 버튼 줄 — 동그란 버튼 + 글자 라벨: 🎤 음성 · ⌨ 글자 · 💬 대화 기록 · 📞 종료(빨강, 2단계 — 첫 탭에 "한 번 더 누르면 통화가 끝나요" 띠). 음성 미지원 브라우저는 음성·글자 버튼을 숨기고 입력창을 고정한다.
+  5. 입력창은 **글자 모드에서만** 버튼 줄 위에 한 줄. "글자" 버튼을 누르면 입력창에 포커스(키보드). 음성 모드에선 입력창이 없다.
+  6. 대화 기록은 "대화 기록" 버튼 → 하단 시트(화면 70%, "닫기"·바깥 탭·Esc로 닫음). 지난 대화·다시 보내기도 시트에서.
+  7. 응답을 기다리는 동안 영상 전체를 어둡게 덮던 3-dot 오버레이를 없앤다(얼굴을 가림) — 자막 자리의 3-dot + 상태 문구로.
+  8. 키보드 — viewport에 `interactive-widget=resizes-content`: Android Chrome에서 키보드가 열리면 화면 높이가 줄어 입력창이 키보드 위에 남는다(iOS Safari는 무시하고 화면을 밀어 올린다).
+- 문서 검토(4종):
+  - PRD — 변경 예정: §4.4 FR-46 신설(영상통화형 레이아웃), FR-16(대화 기록 → 자막 + 시트), §4.7 FR-24(토글 → 버튼 줄)·FR-27(마이크 패널 → 버튼 펄스 + 자막 자리).
+  - TRD — 변경 예정: §5.1 디렉터리(`VoicePanel` → `CallControls`, `CallCaptions`·`HistorySheet` 신규), §5.4 화면·조각 표(`VideoStage` 맞춤 방식·`loading` 오버레이 제거).
+  - PLAN — 변경 예정: M14 신설.
+  - LOG — 본 항목. (보조: `WIREFRAMES.md` §1 조사 행·§4.6 통화 화면 — 착수 시 작성.)
+- 변경 파일(예정): `frontend/index.html`, `frontend/src/routes/CallPage.tsx`, `frontend/src/components/{VideoStage,ChatLog,TextInputBar}.tsx`, `frontend/src/components/{CallControls,CallCaptions,HistorySheet}.tsx`(신규), `frontend/src/components/VoicePanel.tsx`(삭제 — `CallControls`로), `docs/{PRD,TRD,PLAN,LOG,WIREFRAMES}.md`.
+- 검증(예정): `npm run build`, Chrome(MCP) 휴대폰 크기(약 400×800)에서 통화 화면 — 대기·글자 모드·응답 자막·대화 기록 시트·종료 2단계·자막 끔, 글자 크기 125%에서 얼굴이 가려지지 않는지 스크린샷 확인. 독립 리뷰(code-reviewer).
+- 재검토(②) 정정·보강: (a) 기본 입력 모드가 글자라 통화 시작 때 입력창이 보인다 — 숨겨 두면 어르신에게 "글자"를 한 번 더 누르는 단계가 생기므로 한 줄 입력창은 그대로 둔다(얼굴을 가리던 것은 30vh 대화 기록·마이크 패널). (b) `interactive-widget`은 앱 전체에 걸린다 → 마법사의 하단 고정 "이전/다음"도 키보드 위로 올라온다(입력 중에도 누를 수 있음, 데스크톱 영향 없음) — TRD §5.1에 적는다. (c) 휴대폰에서 글을 쓰는 동안은 키보드·입력창·버튼이 화면 대부분을 차지한다 — 응답 자막을 읽어야 하므로 자막은 숨기지 않고 한계로 둔다. (d) cover/contain 기준을 수치로: 보이는 비율 = min(화면비/영상비, 영상비/화면비) < 0.6이면 contain.
+- 실제 수행:
+  - `VideoStage`: 루트를 `absolute inset-0 bg-black`으로, `loading` 3-dot 전체 오버레이 삭제, `chooseFit(화면비, 영상비)`(`MIN_COVER_VISIBLE=0.6`)로 `loadedmetadata`·ResizeObserver 때마다 세 영상의 `object-fit`을 cover/contain으로.
+  - `CallPage`: 검은 바탕 위 `max-w-lg` 화면에 영상 전체 + 위 오버레이(이름·통화 시간·상태 점/문구·"자막 끄기/켜기" — `localStorage socall.captions`) → 그 아래 `CallCaptions`, 아래 오버레이(종료 확인 띠 → 비보안 안내 → 글자 모드에서만 `TextInputBar` → `CallControls`), "대화 기록" → `HistorySheet`. "글자"는 `flushSync`로 입력창을 그린 뒤 같은 클릭 안에서 `focus()`(iOS 키보드), 이미 글자 모드면 포커스만. 휴대폰(`pointer: coarse`)은 보낸 뒤 입력창 `blur()`로 키보드를 내려 얼굴이 다시 보이게. 낮은 화면은 숨기지 않고 줄인다 — 높이 560px 이하: 응답 1줄·내 말 줄 생략, 500px 이하: 버튼 48px·라벨 숨김.
+  - 신규 `CallCaptions`(마지막 대화 `lastExchange` — 내 말 1줄 + 응답 3줄 `line-clamp`, 인식 중 텍스트, 응답 대기 3-dot, 실패 시 "↻ 다시 보내기", 마이크 안내), `CallControls`(동그란 64px 버튼 + 글자 라벨: 음성·글자·대화 기록·종료 — 듣는 중 링, 종료 2단계 "한 번 더"; `InsecureContextNotice` 이전), `HistorySheet`(70% 하단 시트, `role=dialog`, 열리면 "닫기" 포커스, 바깥 탭·Esc), `icons`(마이크·키보드·말풍선). `ChatLog`는 30vh 제한을 없애고 `className`으로 높이를 받으며 글씨 18px. `TextInputBar`는 forwardRef·흰 입력칸·배경 없음. `VoicePanel.tsx` 삭제. `index.html` viewport `interactive-widget=resizes-content`.
+- 예정 대비 차이: (1) **자막 위치를 아래 → 위(이름·상태 바로 아래)로** — Chrome 휴대폰 폭(390×750) 확인에서 세로 사진을 화면 높이에 맞추면 입이 화면 약 65% 높이에 와서 아래 자막(버튼 줄 위)이 입을 가렸다. 위쪽은 머리·이마라 눈·입이 자막과 입력창 사이에 남는다(FaceTime Live Captions도 위 — Meet의 "하단 바 위"는 가로 타일 기준이라 참고만). (2) 재검토 (c) "입력 중에도 자막 유지" 정정 — 키보드가 열리면(Android `resizes-content`) 화면이 약 400px로 줄어 위아래 오버레이가 겹친다 → 처음엔 높이 560px 미만이면 자막을 숨겼으나 리뷰 지적(아래)으로 숨기지 않고 줄이는 것으로 바꿨다(560px 이하 응답 1줄, 500px 이하 버튼 축소). 휴대폰은 보내는 순간 키보드를 내려 응답 자막을 볼 수 있게 했다. (3) 이미 글자 모드에서 "글자"를 누르면 모드 전환 없이 포커스만 — `enableText`가 상태 문구를 "연결됨"으로 덮어써 응답 대기 문구가 지워지는 것을 막는다.
+- 변경 파일: `frontend/index.html`, `frontend/src/routes/CallPage.tsx`, `frontend/src/index.css`, `frontend/src/components/{VideoStage,ChatLog,TextInputBar,Toast,icons}.tsx`, `frontend/src/components/{CallControls,CallCaptions,HistorySheet}.tsx`(신규), `frontend/src/components/VoicePanel.tsx`(삭제), `docs/{PRD,TRD,PLAN,LOG,WIREFRAMES}.md`, `README.md`.
+- 검증:
+  - `npm run build` 통과(tsc + vite). 백엔드 변경 없음 — unittest 비대상.
+  - Chrome(MCP, localhost, 새 시험 게스트·연락처 "손주")로 실제 통화: 대기 영상 전체 화면 → 글자로 "안녕, 오늘 뭐 했어?" → 상태 "목소리를 만들고 있어요… → 얼굴 영상을 만들고 있어요…" 동안 자막에 내 말 + 먼저 온 응답 → 응답 영상 재생 → "연결됨" 뒤에도 마지막 대화 자막 유지 → 새로고침해도 history로 같은 자막. 휴대폰 폭 390×750에서 눈·코·입·턱이 자막(위)과 입력창(아래) 사이에 보임(자막을 위로 옮긴 뒤), 글자 크기 125%에서도 같음(응답은 3줄 뒤 …). 대화 기록 시트 열기·Esc 닫기, "자막 끄기" → 얼굴 전체 + `socall.captions=off`, 종료 첫 탭 → 붉은 띠 "한 번 더 누르면 통화가 끝나요" + 버튼 "한 번 더"(3초 뒤 복귀). 화면 512×300(가로) → 세 영상 `contain`, 다시 390×750 → `cover`. 콘솔 오류 0.
+  - 미실행: 휴대폰 실기기(키보드 `resizes-content`·iOS 포커스), 음성 모드 화면(Chrome 마이크 권한 팝업을 띄우지 않으려고 생략 — 듣는 중 링·인식 중 자막은 코드 리뷰로만 확인).
+- 독립 리뷰(code-reviewer, REQUEST CHANGES — HIGH 0·MEDIUM 5·LOW 13) 반영:
+  - MEDIUM 문서가 자막 위치·숨김을 코드와 반대로 적음 → 본 완료 문서에서 정정(PRD FR-46·TRD §5.4·WIREFRAMES §1·§4.6, `VoicePanel` 언급·README).
+  - MEDIUM 높이 560px 이하에서 자막 블록을 통째로 숨겨 iPhone SE(세로 약 548px)·화면 배율을 키운 Android에서 다시 보내기·마이크 안내·인식 중 텍스트까지 사라짐 → 숨기지 않고 응답 1줄로 줄이고 내 말 줄만 생략.
+  - MEDIUM 토스트(`fixed bottom-6`)가 종료·대화 기록 버튼을 가려 첫 탭이 토스트 닫기로 먹힘 → `Toast`가 `--toast-bottom`을 따르고 CallPage가 아래 오버레이 높이 + 8px로 설정(ResizeObserver, 화면을 떠나면 제거).
+  - MEDIUM 대화 기록 시트가 포커스를 가두지 않고 닫을 때 돌려주지 않음 → 네이티브 `<dialog>.showModal()`(뒤 화면 inert·Esc), 닫히면 연 버튼으로 포커스 복귀, 버튼에 `aria-haspopup`·`aria-expanded`.
+  - MEDIUM 가로 휴대폰·글자 125%에서 아래 오버레이가 입·상태 줄을 덮음 → 높이 500px 이하에서 버튼 48px·라벨 숨김(이름은 aria-label), 자막 1줄.
+  - LOW 반영: 자막을 끈 채 응답 글이 먼저 오면 3-dot이 사라짐, 3줄에서 잘린 응답 → 응답 자막을 누르면 대화 기록, 예전 실패 말풍선을 다시 보내면 자막 짝이 어긋남 → 다시 보낸 말을 맨 아래로 옮김, 듣는 중 기본 안내 "말씀하시면 자동으로 전달돼요" 복원, 머리말 그라데이션이 내용(노치·큰 글씨)과 함께 자라고 "자막 끄기"에 어두운 배경, 종료 확인 띠를 늘 붙어 있는 알림 영역으로(낭독), `onClose` ref(매초 포커스가 튀는 잠재 결함), 버튼 `flex-1 min-w-0`(좁은 화면 잘림), 통화 시간 `role=timer`, 영상마다 자기 비율로 cover/contain. 질문(마법사 입력칸이 하단 고정 버튼 뒤로 스크롤될 수 있음) → `html { scroll-padding-bottom: 7rem }`(실기기 미확인).
+  - 남긴 것: 음성 → 글자 전환 때 응답 대기 상태 문구를 "연결됨"으로 덮는 기존 결함(`useVoiceInput.enableText`) — D29에서 같은 파일을 고치며 함께. iOS가 `max-height`를 작은/큰 뷰포트 중 무엇으로 재는지는 실기기 확인 필요.
+  - 리뷰 반영 뒤 다시: `npm run build` 통과, Chrome에서 대화 기록 dialog 열림·"닫기" 포커스·`aria-expanded=true`·Esc로 닫힌 뒤 포커스 "대화 기록" 복귀, 토스트 영역 `bottom` 218px(아래 오버레이 위), 창 높이 550 → 자막 1줄·내 말 줄 생략, 450 → 버튼 48px·라벨 숨김(얼굴 보임).
+
 ## [2026-12-05] — D27. 휴대폰 음성 인식 시작 실패 — onstart 워치독을 모바일·권한 팝업에 맞춤 [fix]
 - 상태: 완료(실기기 미검증)
 - 배경: 사용자 보고(2026-12-05, Cloudflare 터널로 Android Chrome 통화, 스크린샷 17:17:40) — 음성을 누르면 "음성 인식을 시작하지 못했어요. 텍스트로 대화해요." 토스트 후 텍스트로 돌아감. 서버 로그 대조: 통화 연결 ~17:16:28(통화 시간 01:12와 일치)·첫 메시지 응답 17:16:47 뒤 스크린샷까지 메시지 없음 → 이후 `GET /call/<sid>`(새로고침)·두 번째 메시지. 음성 인식은 브라우저 안에서만 돌아 서버 로그에는 원인이 없다.

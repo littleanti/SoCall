@@ -74,7 +74,8 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - FR-13. 작업이 끝나면 응답 영상을 재생하고 음성은 Web Audio로 동기 재생한다. 음성은 미리 디코드해 두었다가 영상이 실제로 흐르기 시작하는 `playing` 시점에 시작한다(입 모양과 싱크, §D25). idle ↔ 응답 전환은 300ms 크로스페이드이고, 응답 영상이 재생되지 않으면 안내 후 idle로 돌아간다(멈춤 없음, §D24). *구현: `VideoStage.playResponse`, `hooks/useWebAudio`*
 - FR-14. WebSocket으로 작업 단계(`job_stage` llm → tts → video)와 완료를 받고, 소켓이 열려 있지 않으면 폴링(1.5s)으로 폴백한다(열려 있어도 5s 안전 폴링, §D23). 상태 문구가 "생각하고 있어요 → 목소리를 만들고 있어요 → 얼굴 영상을 만들고 있어요 → 말하는 중"으로 바뀌고, 응답 텍스트는 tts 단계에서 먼저 대화창에 보인다(§D24). 메시지는 500자까지. *구현: `lib/ws.ts`, `hooks/useSessionSocket`·`useJobRunner`, `server.py /ws`*
 - FR-15. 영상은 항상 muted 자동재생, AudioContext는 사용자 제스처 안에서 unlock한다(모바일 autoplay 정책). *구현: `useWebAudio.ensureAudioContext`*
-- FR-16. 대화 기록을 표시하고 세션 history를 불러온다. 응답 작업이 실패하면 서버가 그 턴의 history를 되돌리고, 실패한 말풍선에 "↻ 다시 보내기"를 단다(먼저 보인 응답 텍스트는 지운다, §D24). 세션이 없거나 만료되면 "통화가 끝났어요" + "처음으로" 화면을 보여 준다. *구현: `CallPage`, `ChatLog`, `GET /api/history`*
+- FR-16. 대화 기록을 표시하고 세션 history를 불러온다(D28부터 마지막 대화는 자막, 전체는 "대화 기록" 시트). 응답 작업이 실패하면 서버가 그 턴의 history를 되돌리고, 실패한 말풍선에 "↻ 다시 보내기"를 단다(먼저 보인 응답 텍스트는 지운다, §D24). 세션이 없거나 만료되면 "통화가 끝났어요" + "처음으로" 화면을 보여 준다. *구현: `CallPage`, `CallCaptions`, `HistorySheet`·`ChatLog`, `GET /api/history`*
+- FR-46. 통화 화면은 영상통화처럼 상대 얼굴을 **화면 전체**에 띄우고, 이름·통화 시간·상태와 버튼을 그 위에 겹친다. 대화 글은 **마지막 대화만** 이름·상태 아래 자막(내 말 1줄 + 응답 최대 3줄)으로 보이고 끌 수 있다 — 위에 두는 것은 화면 높이에 맞춘 얼굴의 입을 가리지 않기 위해서다. 글 입력창은 글자 모드에서만, 지난 대화는 "대화 기록" 버튼을 눌렀을 때만(하단 시트) 보인다. 얼굴이 잘릴 만큼 사진 비율이 다르면(40% 넘게 잘림) 화면 안에 다 들어오게 맞추고, 높이가 낮은 화면(가로 휴대폰·작은 휴대폰·키보드)에서는 자막을 응답 1줄로, 버튼을 작게 줄인다. 응답 자막을 누르면 대화 기록이 열린다. 버튼이 저절로 숨는 방식은 쓰지 않는다(§D28). *구현: `CallPage`, `components/{VideoStage,CallCaptions,CallControls,HistorySheet}`*
 - FR-17. 통화 상태머신은 useRef 기반 React로 구현하고, WS·타이머·blob URL·오디오·인식기를 정리한다(StrictMode 이중 마운트 안전). *구현: 각 훅·`VideoStage`의 cleanup (D23에서 단일 effect를 조각별로 분리)*
 
 ### 4.5 모바일 React UI
@@ -90,10 +91,10 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 ### 4.7 음성 대화 모드
 > STT는 **브라우저 Web Speech API**(결정 A, 2026-06-10). 인식 텍스트만 기존 `/api/message`로 보내므로 백엔드 변경이 없다. 상세 계약은 TRD §11, 장애 대응은 `VOICE_TROUBLESHOOTING.md`.
 
-- FR-24. 통화 화면에서 음성/텍스트 입력 모드를 토글한다. 미지원 브라우저는 토글을 숨기고, 비보안 접속(`http://<LAN IP>`)이면 이유를 안내한다. *구현: `useVoiceInput.enableVoice`/`enableText`, `VoicePanel.ModeToggle`, `speech.getSpeechSupport`*
+- FR-24. 통화 화면에서 음성/텍스트 입력 모드를 토글한다(D28부터 하단 버튼 줄의 "음성"·"글자" 버튼). 미지원 브라우저는 토글을 숨기고, 비보안 접속(`http://<LAN IP>`)이면 이유를 안내한다. *구현: `useVoiceInput.enableVoice`/`enableText`, `CallControls`, `speech.getSpeechSupport`*
 - FR-25. 사용자가 말을 멈추면 인식을 자동 종료하고 응답 생성을 시작한다(턴테이킹). *구현: `speech.ts` `continuous=false`*
 - FR-26. 응답 영상이 끝나면 자동으로 다시 듣는다. 무발화가 8회 이어지면 텍스트 모드로 돌아가며, 3회째부터 마이크 점검 힌트를 보인다. *구현: `handleResponseEnded`, `MAX_SILENT_CYCLES`, `SILENT_HINT_CYCLES`*
-- FR-27. 듣는 중(마이크 펄스)·인식 중 텍스트(라이브 자막)·안내 문구를 보인다. *구현: `components/VoicePanel`*
+- FR-27. 듣는 중(마이크 펄스)·인식 중 텍스트(라이브 자막)·안내 문구를 보인다(D28부터 마이크 버튼의 링 + 자막 자리). *구현: `components/CallControls`·`CallCaptions` (D28에서 `VoicePanel` 삭제)*
 - FR-28. half-duplex — 작업 진행·응답 재생 중엔 마이크를 끈다. 권한 거부·network·장치 없음 같은 회복 불가 오류는 즉시 텍스트 모드로 전환하고 원인을 안내한다. *구현: `startListening` 가드, `FATAL_SPEECH_ERRORS`, `fallbackToText`*
 
 ### 4.8 대화 내역 기반 페르소나 분석

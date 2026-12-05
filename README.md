@@ -33,7 +33,7 @@ SoCall/
 │   │   ├── routes/         # Welcome(게스트 시작)·Home(연락처)·NewContact(4단계)·Contact(프로필)·Settings·CallPage
 │   │   ├── hooks/          # useGuest(게스트 게이트), useCallContact, useJobRunner(WS+폴링), useVoiceInput(음성 루프), useWebAudio
 │   │   ├── lib/            # api.ts, ws.ts, speech.ts(음성 인식), chatFile.ts, fontScale.ts(글자 크기), format.ts
-│   │   ├── components/     # PageHeader, ContactAvatar, CallStatusScreen, VideoStage, ChatLog, VoicePanel, TextInputBar, Toast
+│   │   ├── components/     # PageHeader, ContactAvatar, CallStatusScreen, VideoStage, CallCaptions, CallControls, HistorySheet, ChatLog, TextInputBar, Toast
 │   │   └── types/          # speech.d.ts (Web Speech API ambient 타입)
 │   └── dist/               # 빌드 산출물 — FastAPI가 서빙 (gitignored, 항상 빌드)
 ├── assets/             # 샘플 데이터

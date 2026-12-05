@@ -12,6 +12,12 @@ body,
   min-height: 100%;
 }
 
+/* 키보드가 열려 화면이 줄 때(viewport interactive-widget=resizes-content) 포커스한 입력칸을
+   하단 고정 버튼(마법사 "이전/다음") 뒤가 아니라 그 위로 스크롤한다 (LOG D28 리뷰). */
+html {
+  scroll-padding-bottom: 7rem;
+}
+
 body {
   margin: 0;
   background-color: #f8fafc;

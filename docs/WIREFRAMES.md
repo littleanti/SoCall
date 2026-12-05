@@ -16,9 +16,12 @@
 | 통화 앱 발신 화면 (Stream·CometChat SDK 문서, WhatsApp 베타) | 상대 이름·사진·"전화 거는 중" 문구·끊기 버튼, 큰 종료 버튼, 연결 상태 문구 | 발신 화면 = 사진 + "○○에게 전화 거는 중..." + 준비 단계 + 경과 시간. 통화 중 상단에 이름·통화 시간 |
 | ElliQ (2024 논문) | 글·버튼·음성을 함께 쓰는 다중 모달 화면이 어르신 대화를 돕는다 | 통화 중 음성/글 입력 병행 유지(기존) |
 | 네이버 클로바 케어콜 | 지난 통화 내용을 기억해 "허리는 좀 어떠세요?"처럼 이어 묻는 기능이 참여를 이끈다 | **이번 범위 밖** — 통화 내용 보관 정책 결정이 먼저다(PRD N6) |
+| 영상통화 화면 (Android 몰입형 콘텐츠 가이드·WhatsApp 전체 화면 통화 보도) — 2026-12-05 추가, LOG D28 | 상대 영상을 화면 전체에 깔고 버튼을 그 위에 겹친다. 전체 화면 영상이 몰입감을 높인다 | 통화 화면 = 얼굴 전체 화면 + 상단·하단 오버레이(§4.6) |
+| 실시간 자막 (Google Meet 도움말·FaceTime Live Captions) — D28 | Meet: 자막은 하단 버튼 줄 **위**, 검은 말풍선에 흰 글씨. FaceTime: 화면 **위쪽**에 말한 사람을 붙여 보여 준다 | 마지막 대화만 자막(내 말 1줄 + 상대 응답 3줄), 반투명 검은 상자, 켜기/끄기. 위치는 **위(FaceTime)** — 세로 얼굴을 화면 높이에 맞추면 입이 아래쪽에 와서 아래 자막은 입을 가린다(구현 중 확인) |
+| 탭하면 버튼 숨기기 (FaceTime·Zoom 사용자 문서) — D28 | 화면을 탭하면 버튼이 모두 숨고 다시 탭하면 나온다 | **채택하지 않음** — 어르신은 버튼이 사라지면 되돌리는 법을 모르고 종료 버튼을 잃는다. 대신 자막 켬/끔으로 얼굴을 더 보이게 |
 | 그리프테크 보도 (HereAfter·StoryFile) | 기대치를 알려 주고, 그만두고 싶을 때 떠날 길이 있어야 한다 | 연락처 삭제·모든 데이터 지우기를 찾기 쉬운 곳에 둔다 |
 
-출처: [KakaoTalk 친구 탭 원복 — Korea Times](https://www.koreatimes.co.kr/business/companies/20251216/kakaotalk-removes-instagram-style-feed-after-user-backlash) · [KakaoTalk 리디자인 분석 — designcompass](https://designcompass.org/en/2025/09/29/fall-or-innovation-a-deep-dive-into-kakaotalks-app-redesign) · [Replika 시작하기 — Replika Help](https://help.replika.com/hc/en-us/articles/115001095892-How-do-I-begin-Replika) · [Replika 온보딩 분석 — screensdesign](https://screensdesign.com/showcase/replika-ai-friend) · [Character.AI 시작하기 — Tom's Guide](https://www.tomsguide.com/ai/character-ai-is-absolutely-bonkers-and-gets-weirder-the-more-you-use-it-heres-how-to-get-started) · [Guest checkout 우선 노출 — Baymard](https://baymard.com/blog/make-guest-checkout-prominent) · [계정 생성 미루기 — Baymard](https://baymard.com/blog/delayed-account-creation) · [게스트 계정 — Privy](https://docs.privy.io/guide/react/authentication/guests) · [게스트 로그인 — Backendless](https://backendless.com/docs/js/users_guest_login.html) · [익명 세션 — Auth0](https://auth0.com/docs/manage-users/sessions/anonymous-sessions) · [고령자 앱 디자인 체계적 문헌고찰 — PMC](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC12350549/) · [Design for Older People — OzCHI 2024](https://outbox.eait.uq.edu.au/uqsville/OzCHI2024/Long%20Papers/Design%20for%20Older%20People%20-%20Improving%20the%20Usability%20of%20Mobile%20Apps%20through%20Targeted%20Design%20Recommendations.pdf) · [Senior accessibility recommendations — arXiv](https://arxiv.org/html/2504.12690v1) · [WCAG 2.2 Target Size (Minimum) — W3C](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html) · [Outgoing call UI — Stream](https://getstream.io/video/docs/react-native/ui-components/call/outgoing-call/) · [Outgoing call — CometChat](https://cometchat.com/docs/ui-kit/ios/outgoing-call) · [WhatsApp 통화 화면 — PhoneArena](https://www.phonearena.com/news/whatsapp-testing-redesign-for-its-calling-screen_id156769) · [ElliQ 논문 — PMC](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC10917141/) · [클로바 케어콜 — 네이버](https://navercorp.com/media/pressReleasesDetail?seq=32029) · [Grief tech — MIT Technology Review](https://www.technologyreview.com/2022/10/18/1061320/digital-clones-of-dead-people/amp/)
+출처: [KakaoTalk 친구 탭 원복 — Korea Times](https://www.koreatimes.co.kr/business/companies/20251216/kakaotalk-removes-instagram-style-feed-after-user-backlash) · [KakaoTalk 리디자인 분석 — designcompass](https://designcompass.org/en/2025/09/29/fall-or-innovation-a-deep-dive-into-kakaotalks-app-redesign) · [Replika 시작하기 — Replika Help](https://help.replika.com/hc/en-us/articles/115001095892-How-do-I-begin-Replika) · [Replika 온보딩 분석 — screensdesign](https://screensdesign.com/showcase/replika-ai-friend) · [Character.AI 시작하기 — Tom's Guide](https://www.tomsguide.com/ai/character-ai-is-absolutely-bonkers-and-gets-weirder-the-more-you-use-it-heres-how-to-get-started) · [Guest checkout 우선 노출 — Baymard](https://baymard.com/blog/make-guest-checkout-prominent) · [계정 생성 미루기 — Baymard](https://baymard.com/blog/delayed-account-creation) · [게스트 계정 — Privy](https://docs.privy.io/guide/react/authentication/guests) · [게스트 로그인 — Backendless](https://backendless.com/docs/js/users_guest_login.html) · [익명 세션 — Auth0](https://auth0.com/docs/manage-users/sessions/anonymous-sessions) · [고령자 앱 디자인 체계적 문헌고찰 — PMC](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC12350549/) · [Design for Older People — OzCHI 2024](https://outbox.eait.uq.edu.au/uqsville/OzCHI2024/Long%20Papers/Design%20for%20Older%20People%20-%20Improving%20the%20Usability%20of%20Mobile%20Apps%20through%20Targeted%20Design%20Recommendations.pdf) · [Senior accessibility recommendations — arXiv](https://arxiv.org/html/2504.12690v1) · [WCAG 2.2 Target Size (Minimum) — W3C](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html) · [Outgoing call UI — Stream](https://getstream.io/video/docs/react-native/ui-components/call/outgoing-call/) · [Outgoing call — CometChat](https://cometchat.com/docs/ui-kit/ios/outgoing-call) · [WhatsApp 통화 화면 — PhoneArena](https://www.phonearena.com/news/whatsapp-testing-redesign-for-its-calling-screen_id156769) · [ElliQ 논문 — PMC](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC10917141/) · [클로바 케어콜 — 네이버](https://navercorp.com/media/pressReleasesDetail?seq=32029) · [Grief tech — MIT Technology Review](https://www.technologyreview.com/2022/10/18/1061320/digital-clones-of-dead-people/amp/) · [Immersive content — Android Developers](https://developer.android.com/design/ui/mobile/guides/layout-and-content/immersive-content) · [WhatsApp 전체 화면 영상통화 — Digital Trends](https://uat4.www.digitaltrends.com/?p=888938) · [Meet 레이아웃(자막은 하단 바 위) — Google Workspace 도움말](https://support.google.com/a/users/answer/13460544?hl=en) · [Hangouts Meet Android 자막 — Google Workspace Updates](https://workspaceupdates.googleblog.com/2019/09/live-captions-in-hangouts-meet-android.html) · [FaceTime Live Captions — Apple iPhone 사용 설명서](https://support.apple.com/guide/iphone/live-captions-beta-iphe0990f7bb/) · [FaceTime 탭하면 버튼 숨김 — Apple Community](https://discussions.apple.com/thread/256230559) · [Zoom 회의 컨트롤 숨기기 — Zoom Community](https://community.zoom.com/meetings-2/how-do-i-hide-meeting-controls-in-android-app-24879)
 
 조사 한계: 카카오톡 하단 탭 구조나 FaceTime·WhatsApp 통화 화면의 1차 설계 문서는 찾지 못했다(위 표의 통화 화면 근거는 SDK 문서·보도). 성과 수치는 대부분 회사 발표다.
 
@@ -147,21 +150,29 @@
 오류: "통화를 준비하지 못했어요" + 사유 + [홈으로] / 세션 없음: "통화가 끝났어요" + [홈으로]
 ```
 
-### 4.6 통화 (`/call/:sid` 준비 완료, CallPage)
+### 4.6 통화 (`/call/:sid` 준비 완료, CallPage) — 영상통화형 (LOG D28)
 ```
 ┌──────────────────────────────────────┐
-│ 손주                         03:12   │  ← 상단 바(어두운): 이름 + 통화 시간
+│ 손주                       03:12     │  ← 위(어두운 그라데이션): 이름·통화 시간
+│ ● 생각하고 있어요...    [자막 끄기]   │     상태·자막 끄기/켜기
 │ ┌──────────────────────────────────┐ │
-│ │        [ 토킹헤드 영상 ]          │ │  ← 기존 VideoStage
+│ │ 나 오늘 뭐 했어?                   │ │  ← 자막: 마지막 대화만(내 말 1줄 흐리게
+│ │ 응, 할머니 나 오늘 학교에서 …       │ │     + 상대 응답 최대 3줄) — 머리·이마 위치
 │ └──────────────────────────────────┘ │
-│ ● 연결됨 / 생각하고 있어요...          │  ← 상태 바(기존)
-│ 대화 기록 (기존 ChatLog)              │
-│ [🎤 음성] [⌨ 글]  (기존 토글)          │
-│ [ 말씀을 입력하세요… ] [보내기]        │
-│ [            통화 종료            ]  │  ← 2단계 확인(기존)
+│          [ 토킹헤드 영상 ]            │  ← 영상이 화면 전체. 눈·입은 자막과
+│           (화면 전체)                 │     입력창 사이에 온다
+│ [ 말씀을 입력하세요…        ] [▶]    │  ← 글자 모드에서만
+│  (🎤)    (⌨)    (💬)    (📞)          │  ← 버튼 줄: 동그란 버튼 + 글자 라벨
+│  음성    글자  대화 기록  종료          │     종료는 빨강·2단계
 └──────────────────────────────────────┘
 ```
-- 전체 높이(`100dvh`) — 앱 공통 머리말을 없애고 통화 화면이 화면을 다 쓴다.
+- 영상은 화면 전체(`100dvh`, 전역 머리말 없음). 사진 비율이 화면과 크게 달라 얼굴이 잘릴 정도면(40% 넘게 잘림) 화면 안에 다 들어오게 줄인다.
+- 자막을 위에 두는 이유: 세로 사진을 화면 높이에 맞추면 입이 화면 약 65% 높이에 온다 — 아래 자막(처음 설계)은 입을 가렸다. 높이가 낮으면(560px 이하 — 가로 휴대폰·작은 휴대폰·키보드) 자막을 응답 1줄로 줄이고, 500px 이하면 버튼을 48px·라벨 없이 줄인다. 응답 자막을 누르면 대화 기록이 열린다(3줄 뒤 잘린 부분). 휴대폰은 보내는 순간 키보드를 내린다. 오류 알림(토스트)은 버튼 줄 위에 뜬다.
+- 자막은 "마지막 대화만" — 다음 턴이 시작될 때까지 남는다(읽는 속도가 느린 어르신이 놓치지 않게, 자동으로 사라지지 않음). 음성 모드에서 말하는 동안은 인식 중인 내 말이 자막 자리에 보인다. 응답을 기다리는 동안은 자막 자리에 3-dot.
+- 지난 대화 전체·"↻ 다시 보내기"는 💬 대화 기록 → 하단 시트(화면 70%, "닫기"·바깥 탭·Esc).
+- 입력창은 글자 모드에서만 — "글자"를 누르면 입력창에 커서가 가고 키보드가 열린다. 음성 모드엔 입력창이 없다.
+- 종료 첫 탭 → 버튼 줄 위에 "한 번 더 누르면 통화가 끝나요" 띠(3초).
+- 화면을 탭하면 버튼이 숨는 방식(FaceTime·Zoom)은 쓰지 않는다(§1).
 - 통화를 끝내면 홈으로 가며 토스트 "통화를 마쳤어요 · 3분 12초".
 
 ### 4.7 설정 (`/settings`, SettingsPage)

@@ -40,7 +40,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={value}>
       {children}
-      <div className="fixed bottom-6 right-4 flex flex-col gap-2 z-50 max-w-[calc(100vw-2rem)]">
+      {/* 통화 화면은 --toast-bottom 으로 버튼 줄 위에 띄운다(LOG D28) */}
+      <div
+        className="fixed right-4 flex flex-col gap-2 z-50 max-w-[calc(100vw-2rem)]"
+        style={{ bottom: 'var(--toast-bottom, 1.5rem)' }}
+      >
         {toasts.map((toast) => (
           <button
             key={toast.id}

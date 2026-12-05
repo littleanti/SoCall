@@ -6,6 +6,8 @@
 // - 영상은 항상 muted+playsInline(모바일 자동재생 보장) — 소리는 호출부가 Web Audio 로 낸다.
 // - 응답 영상이 재생 불가(오류)면 onResponseError — 예전엔 ended 가 오지 않아 통화가 멈췄다.
 // - 부모는 forwardRef 핸들(loadIdle / playResponse / endResponse)로만 조작한다.
+// - D28: 통화 화면 전체를 덮는다(absolute inset-0). 사진 비율이 화면과 많이 달라 cover 로 40% 넘게 잘리면
+//   contain 으로 바꿔 얼굴이 잘리지 않게 한다(남는 곳은 검정). 응답 대기 3-dot 은 자막 자리로 옮겼다(얼굴을 덮지 않게).
 
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef } from 'react';
 
@@ -20,22 +22,27 @@ export interface VideoStageHandle {
 }
 
 interface Props {
-  /** 응답 준비 중 오버레이(3-dot) */
-  loading: boolean;
   onResponseEnded: () => void;
   onResponseError: () => void;
 }
 
 const VIDEO_CLASS = 'absolute inset-0 w-full h-full object-cover transition-opacity duration-300';
+/** cover 로 보이는 비율이 이보다 작으면(= 40% 넘게 잘리면) contain (LOG D28). */
+export const MIN_COVER_VISIBLE = 0.6;
+
+/** 화면비·영상비(가로/세로)로 맞춤 방식을 고른다. */
+export function chooseFit(containerAspect: number, videoAspect: number): 'cover' | 'contain' {
+  if (!(containerAspect > 0) || !(videoAspect > 0)) return 'cover';
+  const visible = Math.min(containerAspect / videoAspect, videoAspect / containerAspect);
+  return visible < MIN_COVER_VISIBLE ? 'contain' : 'cover';
+}
 
 function show(v: HTMLVideoElement | null, on: boolean) {
   if (v) v.style.opacity = on ? '1' : '0';
 }
 
-const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage(
-  { loading, onResponseEnded, onResponseError },
-  ref,
-) {
+const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage({ onResponseEnded, onResponseError }, ref) {
+  const rootRef = useRef<HTMLDivElement>(null);
   const idleARef = useRef<HTMLVideoElement>(null);
   const idleBRef = useRef<HTMLVideoElement>(null);
   const responseRef = useRef<HTMLVideoElement>(null);
@@ -143,6 +150,25 @@ const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage(
     };
   }, [swapToStandby, revokeIdle, clearPendingStart]);
 
+  // 맞춤 방식 — 영상 크기(loadedmetadata)나 화면 크기(회전·키보드)가 바뀌면 다시 고른다. 영상마다 자기 비율로(리뷰 D28).
+  useEffect(() => {
+    const root = rootRef.current;
+    const videos = [idleARef.current, idleBRef.current, responseRef.current].filter((v): v is HTMLVideoElement => !!v);
+    const fitOne = (v: HTMLVideoElement) => {
+      if (!root || !(v.videoWidth > 0) || !(v.videoHeight > 0)) return;
+      v.style.objectFit = chooseFit(root.clientWidth / Math.max(1, root.clientHeight), v.videoWidth / v.videoHeight);
+    };
+    const apply = () => videos.forEach(fitOne);
+    const onMeta = (e: Event) => fitOne(e.currentTarget as HTMLVideoElement);
+    for (const v of videos) v.addEventListener('loadedmetadata', onMeta);
+    const ro = typeof ResizeObserver !== 'undefined' && root ? new ResizeObserver(apply) : null;
+    if (ro && root) ro.observe(root);
+    return () => {
+      for (const v of videos) v.removeEventListener('loadedmetadata', onMeta);
+      ro?.disconnect();
+    };
+  }, []);
+
   useImperativeHandle(
     ref,
     () => ({
@@ -217,20 +243,10 @@ const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage(
   );
 
   return (
-    <div className="relative flex-1 min-h-0 bg-slate-900 overflow-hidden">
+    <div ref={rootRef} className="absolute inset-0 bg-black overflow-hidden">
       <video ref={idleARef} muted playsInline autoPlay className={VIDEO_CLASS} style={{ opacity: 1 }} />
       <video ref={idleBRef} muted playsInline className={VIDEO_CLASS} style={{ opacity: 0 }} />
       <video ref={responseRef} muted playsInline className={VIDEO_CLASS} style={{ opacity: 0 }} />
-
-      {loading && (
-        <div className="absolute inset-0 flex items-center justify-center bg-slate-900/30">
-          <div className="flex gap-2">
-            <span className="w-3.5 h-3.5 rounded-full bg-white/90 animate-bounce [animation-delay:-0.3s]" />
-            <span className="w-3.5 h-3.5 rounded-full bg-white/90 animate-bounce [animation-delay:-0.15s]" />
-            <span className="w-3.5 h-3.5 rounded-full bg-white/90 animate-bounce" />
-          </div>
-        </div>
-      )}
     </div>
   );
 });
