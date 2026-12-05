@@ -307,7 +307,7 @@ createRecognizer({ lang='ko-KR', interimResults=true, onResult(text,isFinal), on
 | `RELISTEN_MS` | 400 | 침묵 종료 후 재청취 지연 |
 | `MAX_SILENT_CYCLES` | 8 | 연속 무발화 상한 → 텍스트 폴백 |
 | `SILENT_HINT_CYCLES` | 3 | 마이크 점검 힌트(B4) |
-| `START_WATCHDOG_MS` | 1000 | onstart 미도착 감지(B1) |
+| `START_WATCHDOG_MS` / `MAX_PROMPT_WAITS` | 2500 / 24 | onstart 미도착 감지(B1). 울릴 때 마이크 권한(`micPermission`)이 `prompt`면 재시도 없이 대기(최대 약 60초), `denied`면 권한 안내 폴백, 그 밖엔 abort+재시도(D27, 예전 1000 — 휴대폰 권한 팝업·느린 시작에서 실패) |
 | `MAX_START_RETRIES` | 3 | 무성 시작 실패 재시도 상한 |
 - 구현 위치: `hooks/useVoiceInput.ts`(D23에서 CallPage에서 분리, 상수·동작 동일). isFinal → `abort()` 후 `onFinal`(=CallPage `submitText`, 중복 POST 방지). `FATAL_SPEECH_ERRORS`(not-allowed·service-not-allowed·network·audio-capture·language-not-supported) → `fallbackToText` + 원인 안내(B2). `no-speech`/`aborted`는 onEnd 재청취에 위임.
 - recognizer는 마운트 시 1회 생성, 콜백은 `speechCbRef` 위임, cleanup에서 `abort()`.

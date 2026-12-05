@@ -27,6 +27,19 @@ export function getSpeechSupport(): SpeechSupport {
 }
 
 /** SpeechRecognition 을 실제 사용할 수 있으면 true (생성자 존재 + 보안 컨텍스트). */
+export type MicPermission = 'granted' | 'denied' | 'prompt' | 'unknown';
+
+/** 마이크 권한 상태 (Permissions API). 미지원·조회 실패면 'unknown' — 휴대폰 권한 팝업 대기 판단용 (LOG D27). */
+export async function micPermission(): Promise<MicPermission> {
+  try {
+    const status = await navigator.permissions?.query({ name: 'microphone' as PermissionName });
+    const state = status?.state;
+    return state === 'granted' || state === 'denied' || state === 'prompt' ? state : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
 export function isSpeechSupported(): boolean {
   return getSpeechSupport() === 'ok';
 }

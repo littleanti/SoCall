@@ -9,7 +9,7 @@
 // - 이벤트·타이머 콜백이 최신 상태를 읽도록 모드·옵션은 ref 로 들고, 내부 함수는 모두 안정 참조다.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createRecognizer, type SpeechHandle } from '@/lib/speech';
+import { createRecognizer, micPermission, type SpeechHandle } from '@/lib/speech';
 
 export type InputMode = 'text' | 'voice';
 
@@ -22,7 +22,10 @@ export const MAX_SILENT_CYCLES = 8;
 // 경우 "사용자 침묵"과 구분이 안 되므로 점검을 유도).
 export const SILENT_HINT_CYCLES = 3;
 // start() 후 onstart 미도착 감지 워치독 — Chrome 의 abort 직후 무성 시작 실패 경합 대응 (B1).
-export const START_WATCHDOG_MS = 1000;
+// 1초는 휴대폰에서 짧았다(권한 팝업·느린 Android 인식기 시작) → 2.5초 (LOG D27).
+export const START_WATCHDOG_MS = 2500;
+// 마이크 권한 팝업이 떠 있는 동안(prompt) 재시도 없이 기다리는 최대 횟수 — 약 60초 뒤 권한 안내로 폴백 (LOG D27).
+export const MAX_PROMPT_WAITS = 24;
 // 무성 시작 실패 연속 재시도 상한 — 초과 시 텍스트 모드 폴백.
 export const MAX_START_RETRIES = 3;
 
@@ -131,18 +134,37 @@ export function useVoiceInput(options: Options): VoiceInput {
     recognizerRef.current.start(); // idempotent — listening UI 는 onstart 에서 켠다
     // onstart 워치독 (B1): Chrome 은 abort() 직후의 start() 가 예외도 이벤트도 없이 실패할 수
     // 있다(winding-down 경합). 실제 onstart 미도착을 감지해 재시도한다.
-    watchdogRef.current = setTimeout(() => {
-      watchdogRef.current = null;
-      if (recognizerRef.current?.isListening()) return; // 정상 시작됨
-      if (modeRef.current !== 'voice' || optsRef.current.isBusy()) return;
-      startRetriesRef.current += 1;
-      if (startRetriesRef.current >= MAX_START_RETRIES) {
-        fallbackToText('음성 인식을 시작하지 못했어요. 텍스트로 대화해요. (새로고침 후 다시 시도해 보세요)');
-        return;
-      }
-      recognizerRef.current?.abort(); // 엔진 상태 리셋 후 재시도
-      startListeningRef.current();
-    }, START_WATCHDOG_MS);
+    let promptWaits = 0;
+    const stillWaiting = () =>
+      !recognizerRef.current?.isListening() && modeRef.current === 'voice' && !optsRef.current.isBusy();
+    const arm = () => {
+      watchdogRef.current = setTimeout(() => {
+        watchdogRef.current = null;
+        if (!stillWaiting()) return; // 정상 시작됨 / 모드 전환 / 작업 중
+        void micPermission().then((perm) => {
+          if (!stillWaiting() || watchdogRef.current !== null) return;
+          // 휴대폰 첫 사용: 권한 팝업이 떠 있으면 onstart 는 허용 뒤에 온다 — abort 하면 팝업이 닫히므로 기다린다 (LOG D27)
+          if (perm === 'prompt' && promptWaits < MAX_PROMPT_WAITS) {
+            promptWaits += 1;
+            optsRef.current.setStatus('마이크 사용을 허용해 주세요');
+            arm();
+            return;
+          }
+          if (perm === 'denied' || perm === 'prompt') {
+            fallbackToText(FATAL_SPEECH_ERRORS['not-allowed']);
+            return;
+          }
+          startRetriesRef.current += 1;
+          if (startRetriesRef.current >= MAX_START_RETRIES) {
+            fallbackToText('음성 인식을 시작하지 못했어요. 텍스트로 대화해요. (새로고침 후 다시 시도해 보세요)');
+            return;
+          }
+          recognizerRef.current?.abort(); // 엔진 상태 리셋 후 재시도
+          startListeningRef.current();
+        });
+      }, START_WATCHDOG_MS);
+    };
+    arm();
   }, [clearRelisten, clearWatchdog, fallbackToText]);
   // 워치독·재청취 타이머가 자기참조 의존성 없이 최신 startListening 을 부르도록.
   const startListeningRef = useRef(startListening);
