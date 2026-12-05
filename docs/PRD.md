@@ -91,9 +91,9 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 ### 4.7 음성 대화 모드
 > STT는 **브라우저 Web Speech API**(결정 A, 2026-06-10). 인식 텍스트만 기존 `/api/message`로 보내므로 백엔드 변경이 없다. 상세 계약은 TRD §11, 장애 대응은 `VOICE_TROUBLESHOOTING.md`.
 
-- FR-24. 통화 화면에서 음성/텍스트 입력 모드를 토글한다(D28부터 하단 버튼 줄의 "음성"·"글자" 버튼). 미지원 브라우저는 토글을 숨기고, 비보안 접속(`http://<LAN IP>`)이면 이유를 안내한다. *구현: `useVoiceInput.enableVoice`/`enableText`, `CallControls`, `speech.getSpeechSupport`*
+- FR-24. 통화 화면에서 음성/텍스트 입력 모드를 토글한다(D28부터 하단 버튼 줄의 "음성"·"글자" 버튼). 음성 모드에서 "음성"을 다시 누르면 음소거(마이크 끔 — 응답이 끝나도 다시 듣지 않음), 한 번 더 누르면 해제한다. 글자로 갔다가 음성을 다시 고르면 음소거는 풀리고, 대화 기록을 열고 닫는 것은 음소거에 영향이 없다. 마이크 버튼을 누른 뒤 0.8초 안의 다음 탭은 무시한다(두 번 눌림 — §D29). *구현: `CallPage.handleMicButton`, `useVoiceInput.mute`/`unmute`* 미지원 브라우저는 토글을 숨기고, 비보안 접속(`http://<LAN IP>`)이면 이유를 안내한다. *구현: `useVoiceInput.enableVoice`/`enableText`, `CallControls`, `speech.getSpeechSupport`*
 - FR-25. 사용자가 말을 멈추면 인식을 자동 종료하고 응답 생성을 시작한다(턴테이킹). *구현: `speech.ts` `continuous=false`*
-- FR-26. 응답 영상이 끝나면 자동으로 다시 듣는다. 무발화가 8회 이어지면 텍스트 모드로 돌아가며, 3회째부터 마이크 점검 힌트를 보인다. *구현: `handleResponseEnded`, `MAX_SILENT_CYCLES`, `SILENT_HINT_CYCLES`*
+- FR-26. 응답 영상이 끝나면 자동으로 다시 듣는다(음소거가 아니면 — FR-24, §D29). 무발화가 8회 이어지면 텍스트 모드로 돌아가며, 3회째부터 마이크 점검 힌트를 보인다. *구현: `handleResponseEnded`, `MAX_SILENT_CYCLES`, `SILENT_HINT_CYCLES`*
 - FR-27. 듣는 중(마이크 펄스)·인식 중 텍스트(라이브 자막)·안내 문구를 보인다(D28부터 마이크 버튼의 링 + 자막 자리). *구현: `components/CallControls`·`CallCaptions` (D28에서 `VoicePanel` 삭제)*
 - FR-28. half-duplex — 작업 진행·응답 재생 중엔 마이크를 끈다. 권한 거부·network·장치 없음 같은 회복 불가 오류는 즉시 텍스트 모드로 전환하고 원인을 안내한다. *구현: `startListening` 가드, `FATAL_SPEECH_ERRORS`, `fallbackToText`*
 
@@ -151,7 +151,7 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - A5. `/call/:id` 새로고침 딥링크가 동작하고 WS 중복 연결이 없다.
 - A6. `npm run build` 후 FastAPI가 `dist/`를 같은 출처로 서빙한다.
 - A7. 키·대화 원문이 서버 로그·응답에 나오지 않는다.
-- A8. 음성 모드에서 말하면 자동 전송되고, 응답이 끝나면 다시 듣는다(RUNBOOK §6).
+- A8. 음성 모드에서 말하면 자동 전송되고, 응답이 끝나면 다시 듣는다(음소거면 듣지 않음 — §D29)(RUNBOOK §6).
 - A9. 분석이 실패해도 세션이 만들어지고 정적 페르소나로 통화가 된다.
 
 > 검증 상태: A1은 live 스모크 통과, A2·A3는 단위 테스트(HTTP 목) 통과(LOG D22). A6·A7·A9는 정적 검증 완료(D12·D15). A4·A5·A8은 live 미실행 — `RUNBOOK.md`.

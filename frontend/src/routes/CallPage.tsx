@@ -44,6 +44,7 @@ const STAGE_STATUS: Record<string, string> = {
 const END_CONFIRM_MS = 3000;
 const RESUME_AFTER_ERROR_MS = 2500;
 const CAPTIONS_KEY = 'socall.captions'; // 'off' 면 대화 자막을 숨긴다(LOG D28)
+const VOICE_DOUBLE_TAP_MS = 800; // 마이크 버튼을 누른 뒤 이 안의 다음 탭은 무시 — 두 번 눌러 켜자마자 꺼지지 않게(LOG D29)
 
 function loadCaptionsOn(): boolean {
   try {
@@ -67,6 +68,7 @@ export default function CallPage() {
   const [captionsOn, setCaptionsOn] = useState(loadCaptionsOn);
   const [historyOpen, setHistoryOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const lastMicTapAtRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement>(null); // 아래 오버레이 — 토스트를 그 위에 띄운다
 
   const speechSupport = getSpeechSupport(); // 'ok' | 'insecure-context' | 'no-api' (B3)
@@ -221,6 +223,29 @@ export default function CallPage() {
     audio.ensureAudioContext();
     voice.enableVoice();
   }, [audio, voice]);
+
+  // 음성 버튼(LOG D29): 글자 모드면 음성 모드로(음소거는 풀린 채 바로 듣기), 음성 모드면 음소거 토글.
+  // "대화 기록"을 열고 닫아도 음소거는 그대로다(마이크와 무관). 해제도 제스처라 AudioContext 를 같이 연다.
+  const handleMicButton = useCallback(() => {
+    const now = Date.now();
+    if (now - lastMicTapAtRef.current < VOICE_DOUBLE_TAP_MS) return; // 두 번 눌림(진입·음소거·해제 모두)
+    lastMicTapAtRef.current = now;
+    // 직접 마이크를 다뤘으니 오류 뒤 자동 재청취 예약은 취소한다(늦게 울려 상태 문구를 "마이크 준비 중"으로 덮지 않게 — 리뷰 D29)
+    if (resumeTimerRef.current) {
+      clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+    if (voice.inputMode !== 'voice') {
+      enableVoiceMode();
+      return;
+    }
+    if (voice.muted) {
+      audio.ensureAudioContext();
+      voice.unmute();
+    } else {
+      voice.mute();
+    }
+  }, [voice, audio, enableVoiceMode]);
 
   // 글자 모드 = 입력창을 띄우고 바로 포커스. 입력창이 이 클릭 안에서 그려지도록 flushSync —
   // iOS 는 사용자 제스처 안에서 focus() 해야 키보드가 열린다. 이미 글자 모드면 포커스만(상태 문구를 덮지 않게).
@@ -400,6 +425,7 @@ export default function CallPage() {
             interimText={voice.inputMode === 'voice' ? voice.interimText : ''}
             hint={voice.inputMode === 'voice' ? voice.voiceHint : null}
             listening={voice.inputMode === 'voice' && voice.listening}
+            muted={voice.inputMode === 'voice' && voice.muted}
             waiting={loading}
             onRetry={handleRetry}
             retryDisabled={sending}
@@ -416,9 +442,7 @@ export default function CallPage() {
           <p
             role="status"
             className={
-              confirmEnd
-                ? 'mx-4 rounded-full bg-red-600 px-4 py-2 text-center text-base font-semibold'
-                : 'sr-only'
+              confirmEnd ? 'mx-4 rounded-full bg-red-600 px-4 py-2 text-center text-base font-semibold' : 'sr-only'
             }
           >
             {confirmEnd ? '한 번 더 누르면 통화가 끝나요' : ''}
@@ -431,9 +455,10 @@ export default function CallPage() {
             speechSupported={speechSupported}
             mode={voice.inputMode}
             listening={voice.listening}
+            muted={voice.muted}
             confirmEnd={confirmEnd}
             historyOpen={historyOpen}
-            onVoice={enableVoiceMode}
+            onVoice={handleMicButton}
             onText={enableTextMode}
             onHistory={openHistory}
             onEnd={handleEndCall}

@@ -7,6 +7,8 @@
 //   nomatch 는 재발화 안내(B5), 무발화 상한에서 텍스트 폴백.
 // - recognizer 는 마운트 시 1회 생성하고 콜백은 ref 로 위임한다(StrictMode-safe, cleanup 에서 abort).
 // - 이벤트·타이머 콜백이 최신 상태를 읽도록 모드·옵션은 ref 로 들고, 내부 함수는 모두 안정 참조다.
+// - 음소거(LOG D29): 음성 모드 안에서만 의미가 있다. 음소거 중엔 듣지 않고(재생이 끝나도 다시 듣지 않음),
+//   unmute() 로 다시 듣는다. 모드를 바꾸면(글자·폴백·음성 재진입) 음소거는 풀린다 — 음성을 다시 고르는 것이 "말하겠다"는 뜻이라서.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRecognizer, micPermission, type SpeechHandle } from '@/lib/speech';
@@ -28,6 +30,7 @@ export const START_WATCHDOG_MS = 2500;
 export const MAX_PROMPT_WAITS = 24;
 // 무성 시작 실패 연속 재시도 상한 — 초과 시 텍스트 모드 폴백.
 export const MAX_START_RETRIES = 3;
+export const MUTED_STATUS = '마이크를 껐어요'; // 다시 켜는 법은 자막 자리에 안내(CallCaptions)
 
 // 회복 불가능한 인식 오류 → 즉시 루프 중단 + 원인별 안내 (B2). 코드별 메시지는
 // VOICE_TROUBLESHOOTING §2 의 원인 분석과 1:1 대응한다.
@@ -57,10 +60,15 @@ export interface VoiceInput {
   listening: boolean;
   interimText: string;
   voiceHint: string | null;
+  /** 음성 모드에서 마이크를 끈 상태(LOG D29) — 음성 모드가 아니면 항상 false */
+  muted: boolean;
   /** 음성 모드 진입. 호출부가 같은 제스처 안에서 AudioContext 를 먼저 unlock 한다. */
   enableVoice: () => void;
   enableText: () => void;
-  /** 응답 재생이 끝났을 때 — 음성 모드면 다시 듣는다. */
+  /** 음성 모드에서 마이크 끄기/다시 켜기. 음성 모드가 아니면 아무것도 하지 않는다. */
+  mute: () => void;
+  unmute: () => void;
+  /** 응답 재생이 끝났을 때 — 음성 모드면(음소거가 아니면) 다시 듣는다. */
   resume: () => void;
   /** 인식·타이머 정리(통화 종료). */
   stop: () => void;
@@ -74,19 +82,31 @@ export function useVoiceInput(options: Options): VoiceInput {
   const [listening, setListening] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [voiceHint, setVoiceHint] = useState<string | null>(null);
+  const [muted, setMutedState] = useState(false);
 
   const recognizerRef = useRef<SpeechHandle | null>(null);
   const modeRef = useRef<InputMode>('text'); // 콜백에서 읽는 현재 모드(상태 미러, 즉시 갱신)
+  const mutedRef = useRef(false); // 음소거 상태 미러(콜백용)
   const relistenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sawFinalRef = useRef(false); // 직전 인식 세션에서 최종 결과를 받았는지 (침묵 종료 판별)
   const silentCyclesRef = useRef(0); // 연속 무발화 재청취 횟수
   const startRetriesRef = useRef(0); // 무성 시작 실패 연속 재시도 횟수
 
-  const setMode = useCallback((mode: InputMode) => {
-    modeRef.current = mode;
-    setInputMode(mode);
+  const setMuted = useCallback((on: boolean) => {
+    mutedRef.current = on;
+    setMutedState(on);
   }, []);
+
+  // 모드가 바뀌면 음소거는 풀린다(글자로 갔다가 음성을 다시 고르면 바로 듣는다 — LOG D29).
+  const setMode = useCallback(
+    (mode: InputMode) => {
+      modeRef.current = mode;
+      setInputMode(mode);
+      setMuted(false);
+    },
+    [setMuted],
+  );
 
   const clearRelisten = useCallback(() => {
     if (relistenTimerRef.current !== null) {
@@ -115,7 +135,7 @@ export function useVoiceInput(options: Options): VoiceInput {
       setInterimText('');
       setVoiceHint(null);
       setMode('text');
-      optsRef.current.setStatus('연결됨');
+      if (!optsRef.current.isBusy()) optsRef.current.setStatus('연결됨'); // 응답 대기 문구는 덮지 않는다(리뷰 D29)
       optsRef.current.pushToast(message, kind);
     },
     [clearRelisten, clearWatchdog, setMode],
@@ -123,7 +143,7 @@ export function useVoiceInput(options: Options): VoiceInput {
 
   // 청취 시작 (반-이중: 작업·재생 중이거나 음성 모드가 아니면 금지)
   const startListening = useCallback(() => {
-    if (modeRef.current !== 'voice') return;
+    if (modeRef.current !== 'voice' || mutedRef.current) return;
     if (optsRef.current.isBusy()) return;
     if (!recognizerRef.current) return;
     clearRelisten();
@@ -136,7 +156,10 @@ export function useVoiceInput(options: Options): VoiceInput {
     // 있다(winding-down 경합). 실제 onstart 미도착을 감지해 재시도한다.
     let promptWaits = 0;
     const stillWaiting = () =>
-      !recognizerRef.current?.isListening() && modeRef.current === 'voice' && !optsRef.current.isBusy();
+      !recognizerRef.current?.isListening() &&
+      modeRef.current === 'voice' &&
+      !mutedRef.current &&
+      !optsRef.current.isBusy();
     const arm = () => {
       watchdogRef.current = setTimeout(() => {
         watchdogRef.current = null;
@@ -182,8 +205,8 @@ export function useVoiceInput(options: Options): VoiceInput {
   const onSpeechStart = useCallback(() => {
     clearWatchdog();
     startRetriesRef.current = 0;
-    if (modeRef.current !== 'voice') {
-      recognizerRef.current?.abort(); // 시작 직전 모드가 바뀐 경합 — 즉시 중단
+    if (modeRef.current !== 'voice' || mutedRef.current) {
+      recognizerRef.current?.abort(); // 시작 직전 모드가 바뀌었거나 음소거한 경합 — 즉시 중단
       return;
     }
     setListening(true);
@@ -191,7 +214,7 @@ export function useVoiceInput(options: Options): VoiceInput {
   }, [clearWatchdog]);
 
   const onSpeechResult = useCallback((text: string, isFinal: boolean) => {
-    if (modeRef.current !== 'voice') return;
+    if (modeRef.current !== 'voice' || mutedRef.current) return; // 음소거 직전 말은 보내지 않는다
     setVoiceHint(null); // 결과가 온다 = 마이크·인식 체인 정상 → 점검 힌트 해제
     if (!isFinal) {
       setInterimText(text); // 중간 결과 → 라이브 자막만
@@ -213,6 +236,7 @@ export function useVoiceInput(options: Options): VoiceInput {
       clearWatchdog();
       setListening(false);
       setInterimText('');
+      if (mutedRef.current) return; // 음소거로 멈춘 뒤 오는 오류 — 실제 문제라면 해제할 때 다시 난다(리뷰 D29)
       const fatal = FATAL_SPEECH_ERRORS[err];
       if (fatal) {
         fallbackToText(fatal); // 권한 거부·network·장치 없음 등 (B2)
@@ -228,7 +252,7 @@ export function useVoiceInput(options: Options): VoiceInput {
     setListening(false);
     // 최종 결과 없이 침묵으로 종료됐고, 여전히 음성 모드·작업 없음이면 재청취 (대기 유지).
     if (sawFinalRef.current) return;
-    if (modeRef.current !== 'voice') return;
+    if (modeRef.current !== 'voice' || mutedRef.current) return;
     if (optsRef.current.isBusy()) return;
     silentCyclesRef.current += 1;
     if (silentCyclesRef.current >= SILENT_HINT_CYCLES) {
@@ -290,15 +314,62 @@ export function useVoiceInput(options: Options): VoiceInput {
     setMode('text');
     stop();
     setVoiceHint(null);
-    optsRef.current.setStatus('연결됨');
+    // 응답을 기다리는 중이면 단계 문구("생각하고 있어요...")를 덮지 않는다(리뷰 D28 → D29)
+    if (!optsRef.current.isBusy()) optsRef.current.setStatus('연결됨');
   }, [setMode, stop]);
 
+  // 음소거 — 듣던 중이면 그 말은 버리고(abort) 재청취 타이머도 멈춘다. 작업 중이면 단계 문구를 덮지 않는다.
+  const mute = useCallback(() => {
+    if (modeRef.current !== 'voice' || mutedRef.current) return;
+    setMuted(true);
+    sawFinalRef.current = true; // onend 의 재청취 차단
+    silentCyclesRef.current = 0;
+    startRetriesRef.current = 0;
+    // 시작을 기다리는 중(권한 팝업일 수 있음)이면 abort 하지 않는다 — abort 는 팝업을 닫는다(D27, 리뷰 D29).
+    // 늦게 오는 onstart 는 onSpeechStart 가 음소거를 보고 abort 한다.
+    const startPending = watchdogRef.current !== null && !recognizerRef.current?.isListening();
+    clearRelisten();
+    clearWatchdog();
+    if (!startPending) recognizerRef.current?.abort();
+    setListening(false);
+    setInterimText('');
+    setVoiceHint(null);
+    if (!optsRef.current.isBusy()) optsRef.current.setStatus(MUTED_STATUS);
+  }, [setMuted, clearRelisten, clearWatchdog]);
+
+  // 음소거 풀기 — 작업·재생 중이면 끝난 뒤 resume() 이 듣기 시작한다.
+  const unmute = useCallback(() => {
+    if (modeRef.current !== 'voice' || !mutedRef.current) return;
+    setMuted(false);
+    silentCyclesRef.current = 0;
+    startRetriesRef.current = 0;
+    setVoiceHint(null);
+    if (!optsRef.current.isBusy()) startListening();
+  }, [setMuted, startListening]);
+
   const resume = useCallback(() => {
-    if (modeRef.current === 'voice') startListening();
+    if (modeRef.current !== 'voice') return;
+    if (mutedRef.current) {
+      optsRef.current.setStatus(MUTED_STATUS); // 응답이 끝나도 다시 듣지 않는다 — 음소거임을 알린다
+      return;
+    }
+    startListening();
   }, [startListening]);
 
   return useMemo(
-    () => ({ inputMode, listening, interimText, voiceHint, enableVoice, enableText, resume, stop }),
-    [inputMode, listening, interimText, voiceHint, enableVoice, enableText, resume, stop],
+    () => ({
+      inputMode,
+      listening,
+      interimText,
+      voiceHint,
+      muted,
+      enableVoice,
+      enableText,
+      mute,
+      unmute,
+      resume,
+      stop,
+    }),
+    [inputMode, listening, interimText, voiceHint, muted, enableVoice, enableText, mute, unmute, resume, stop],
   );
 }

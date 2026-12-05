@@ -1,10 +1,11 @@
 // 통화 하단 버튼 줄 — 영상통화 앱처럼 영상 위에 겹친 동그란 버튼 + 글자 라벨 (LOG D28, WIREFRAMES §4.6).
 // 음성 · 글자 · 대화 기록 · 종료(빨강, 2단계). 음성 인식이 안 되는 브라우저는 음성·글자 버튼을 숨긴다(글자 고정).
+// 음성 버튼(LOG D29): 글자 모드에선 "음성으로 말하기", 음성 모드에선 음소거 토글 — 음소거면 빗금 마이크 + 라벨 "음소거".
 // 낮은 화면(높이 500px 이하 — 가로 휴대폰·키보드)은 동그라미를 48px 로 줄이고 글자 라벨을 숨긴다(이름은 aria-label 로 남음).
 
 import type { ReactNode } from 'react';
 import type { InputMode } from '@/hooks/useVoiceInput';
-import { ChatIcon, KeyboardIcon, MicIcon, PhoneIcon } from '@/components/icons';
+import { ChatIcon, KeyboardIcon, MicIcon, MicOffIcon, PhoneIcon } from '@/components/icons';
 
 const IDLE = 'bg-white/20 text-white backdrop-blur-sm hover:bg-white/30';
 const ACTIVE = 'bg-white text-slate-900';
@@ -54,6 +55,7 @@ export default function CallControls({
   speechSupported,
   mode,
   listening,
+  muted,
   confirmEnd,
   historyOpen,
   onVoice,
@@ -64,6 +66,8 @@ export default function CallControls({
   speechSupported: boolean;
   mode: InputMode;
   listening: boolean;
+  /** 음성 모드에서 마이크를 끈 상태 */
+  muted: boolean;
   confirmEnd: boolean;
   historyOpen: boolean;
   onVoice: () => void;
@@ -75,16 +79,16 @@ export default function CallControls({
     <div className="flex items-start justify-around gap-1 px-2">
       {speechSupported && (
         <>
+          {/* 라벨이 상태마다 바뀌는 버튼이라 aria-pressed 대신 행동 이름을 쓴다 */}
           <RoundButton
-            label="음성"
-            ariaLabel="음성으로 말하기"
+            label={mode === 'voice' && muted ? '음소거' : '음성'}
+            ariaLabel={mode !== 'voice' ? '음성으로 말하기' : muted ? '음소거 풀기' : '음성 끄기(음소거)'}
             onClick={onVoice}
-            pressed={mode === 'voice'}
-            circleClass={mode === 'voice' ? ACTIVE : IDLE}
+            circleClass={mode !== 'voice' ? IDLE : muted ? 'bg-white text-red-600' : ACTIVE}
           >
             {/* 듣는 중에만 퍼지는 링 */}
             {listening && <span className="absolute inset-0 rounded-full bg-indigo-400/60 animate-ping" />}
-            <MicIcon className="relative w-7 h-7" />
+            {mode === 'voice' && muted ? <MicOffIcon /> : <MicIcon className="relative w-7 h-7" />}
           </RoundButton>
           <RoundButton
             label="글자"

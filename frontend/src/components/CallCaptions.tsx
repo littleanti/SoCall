@@ -27,6 +27,7 @@ export default function CallCaptions({
   interimText,
   hint,
   listening,
+  muted,
   waiting,
   onRetry,
   retryDisabled,
@@ -38,6 +39,8 @@ export default function CallCaptions({
   hint: string | null;
   /** 음성 모드에서 듣는 중 — 말이 없을 때 "말씀하시면 자동으로 전달돼요"를 보인다 */
   listening: boolean;
+  /** 음성 모드에서 음소거 중 — 다시 켜는 법을 안내한다(LOG D29) */
+  muted: boolean;
   waiting: boolean;
   onRetry: (id: number) => void;
   retryDisabled: boolean;
@@ -50,7 +53,8 @@ export default function CallCaptions({
   const showReply = !speaking && showConversation && !!reply;
   // 응답 글이 먼저 와도 자막이 꺼져 있으면 기다림 표시는 영상이 나올 때까지 남긴다(리뷰 D28)
   const showDots = !speaking && waiting && !showReply;
-  const idleHint = !hint && listening && !speaking ? '말씀하시면 자동으로 전달돼요' : null;
+  const idleHint =
+    hint || speaking ? null : muted ? '음소거를 다시 누르면 들어요' : listening ? '말씀하시면 자동으로 전달돼요' : null;
 
   if (!speaking && !showMine && !showReply && !showDots && !hint && !idleHint) return null;
 

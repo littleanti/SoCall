@@ -89,3 +89,11 @@ export function ChatIcon({ className = 'w-7 h-7' }: IconProps) {
     </svg>
   );
 }
+
+export function MicOffIcon({ className = 'w-7 h-7' }: IconProps) {
+  return (
+    <svg {...base} className={className}>
+      <path d="M15 9.3V5a3 3 0 0 0-5.7-1.3M9 9v2a3 3 0 0 0 5.1 2.1M19 10a7 7 0 0 1-1.1 3.8M5 10a7 7 0 0 0 11.4 5.4M12 17v5M8 22h8M3 3l18 18" />
+    </svg>
+  );
+}

@@ -240,7 +240,7 @@ frontend/src/
 | `components/VideoStage` (forwardRef) | 비디오 3개(idle-a/idle-b/response), idle blob objectURL 무작위 순환, opacity 300ms 크로스페이드. 핸들 `loadIdle(urls, signal)`(기존 blob 먼저 해제) · `playResponse(url, onReady)` · `endResponse()`, 응답 영상 오류 → `onResponseError`(멈춤 대신 idle 복귀) |
 | `hooks/useWebAudio` | 응답 음성 `decodeAudioData` 재생, AudioContext는 제스처 안 동기 unlock |
 | `hooks/useJobRunner` | `submit`→`POST /api/message`→WS `job_stage`(중복 단계 무시)·`job_complete`. `busy`는 전송부터 재생 종료 `finish()`까지(job_id 받기 전 구간 포함 — 이중 전송 창 제거). WS 미연결 1.5s 폴링, 연결 중에도 5s 안전 폴링(재연결 사이 유실 대비). job_id보다 먼저 온 완료 메시지는 보관 후 매칭(즉시 실패 경합) |
-| `hooks/useVoiceInput` | §11 반-이중 루프·B1~B5, `resume()`은 응답 종료·작업 오류 뒤 음성 모드면 다시 청취 |
+| `hooks/useVoiceInput` | §11 반-이중 루프·B1~B5, `resume()`은 응답 종료·작업 오류 뒤 음성 모드면(음소거가 아니면) 다시 청취, `mute()`·`unmute()`(D29) |
 | `CallCaptions`(`lastExchange`) · `CallControls`(+`InsecureContextNotice`) · `HistorySheet`(+`ChatLog`) · `TextInputBar`(forwardRef, `maxLength=500`) | 표시 전용 (D28, `VoicePanel`·`ModeToggle` 삭제) |
 - 응답 영상 muted + Web Audio. 음성은 `useWebAudio.loadAudio`(15s 제한)로 디코드하는 동안 영상도 병렬로 로딩하고(`playResponse(url, onReady, gate)`), 둘 다 준비되면 `play()` → `playing` 이벤트에서 `playBuffer`로 시작한다(LOG D25 — 예전엔 `canplay` 뒤에야 fetch·디코드를 시작해 소리가 늦었다). 대기 중 `canplay`·`playing` 리스너는 턴이 끝나거나 실패하면 떼어 낸다. 콜백은 ref 미러(재연결·재생성 없음).
 
@@ -311,6 +311,7 @@ createRecognizer({ lang='ko-KR', interimResults=true, onResult(text,isFinal), on
 | `SILENT_HINT_CYCLES` | 3 | 마이크 점검 힌트(B4) |
 | `START_WATCHDOG_MS` / `MAX_PROMPT_WAITS` | 2500 / 24 | onstart 미도착 감지(B1). 울릴 때 마이크 권한(`micPermission`)이 `prompt`면 재시도 없이 대기(최대 약 60초), `denied`면 권한 안내 폴백, 그 밖엔 abort+재시도(D27, 예전 1000 — 휴대폰 권한 팝업·느린 시작에서 실패) |
 | `MAX_START_RETRIES` | 3 | 무성 시작 실패 재시도 상한 |
+- 음소거(D29): `VoiceInput.muted`·`mute()`·`unmute()` — 음성 모드 안에서만. `mutedRef`가 `startListening`·워치독·`onSpeechStart/Result/End`를 막고 `resume()`은 음소거면 상태 문구만 바꾼다. `setMode`(글자·폴백·음성 재진입)가 음소거를 푼다. CallPage는 처리한 마이크 탭 뒤 0.8초(`VOICE_DOUBLE_TAP_MS`) 안의 탭을 무시하고(진입·음소거·해제), 오류 뒤 자동 재청취 예약을 취소한다. 시작 대기 중(권한 팝업) 음소거는 abort하지 않는다. 상태 `MUTED_STATUS`="마이크를 껐어요", 자막 자리 "음소거를 다시 누르면 들어요". `enableText`는 작업 중이면 상태 문구를 덮지 않는다.
 - 구현 위치: `hooks/useVoiceInput.ts`(D23에서 CallPage에서 분리, 상수·동작 동일). isFinal → `abort()` 후 `onFinal`(=CallPage `submitText`, 중복 POST 방지). `FATAL_SPEECH_ERRORS`(not-allowed·service-not-allowed·network·audio-capture·language-not-supported) → `fallbackToText` + 원인 안내(B2). `no-speech`/`aborted`는 onEnd 재청취에 위임.
 - recognizer는 마운트 시 1회 생성, 콜백은 `speechCbRef` 위임, cleanup에서 `abort()`.
 
