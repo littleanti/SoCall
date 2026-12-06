@@ -33,7 +33,7 @@ SoCall/
 │   ├── public/defaults/    # 기본으로 바로 만들기용 기본 인물 사진 girl·boy·female·male.jpg(AI가 만든 가상 인물) + voices/{girl,boy,female,male}-{1,2}.mp3(합성 음성, 어린이만 음높이 변조)
 │   ├── src/
 │   │   ├── routes/         # Welcome(게스트 시작)·Home(연락처)·NewContact(선택 화면 + 기본·내 자료 두 경로, newContact/)·Contact(프로필)·Settings·CallPage
-│   │   ├── hooks/          # useGuest(게스트 게이트), useCallContact, useJobRunner(WS+폴링), useVoiceInput(음성 루프), useVoiceRecorder(목소리 바로 녹음), useWebAudio
+│   │   ├── hooks/          # useGuest(게스트 게이트), useCallContact, useJobRunner(WS+폴링), useVoiceInput(음성 루프), useVoiceRecorder(목소리 바로 녹음), usePhotoCamera(사진 바로 찍기), useWebAudio
 │   │   ├── lib/            # api.ts, ws.ts, speech.ts(음성 인식), chatFile.ts, fontScale.ts(글자 크기), format.ts
 │   │   ├── components/     # PageHeader, ContactAvatar, CallStatusScreen, VideoStage, CallCaptions, CallControls, HistorySheet, ChatLog, TextInputBar, Toast
 │   │   └── types/          # speech.d.ts (Web Speech API ambient 타입)
