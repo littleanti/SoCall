@@ -30,14 +30,15 @@ SoCall/
 │   ├── index.html
 │   ├── package.json
 │   ├── vite.config.ts      # base:'/', dev proxy(/api·/media·/ws → :8000)
-│   ├── public/defaults/    # 연락처 만들기의 기본 사진 female.jpg·male.jpg (AI가 만든 가상 인물)
+│   ├── public/defaults/    # 기본으로 바로 만들기용 기본 인물 사진 girl·boy·female·male.jpg(AI가 만든 가상 인물) + voices/{girl,boy,female,male}-{1,2}.mp3(합성 음성, 어린이만 음높이 변조)
 │   ├── src/
-│   │   ├── routes/         # Welcome(게스트 시작)·Home(연락처)·NewContact(4단계)·Contact(프로필)·Settings·CallPage
+│   │   ├── routes/         # Welcome(게스트 시작)·Home(연락처)·NewContact(선택 화면 + 기본·내 자료 두 경로, newContact/)·Contact(프로필)·Settings·CallPage
 │   │   ├── hooks/          # useGuest(게스트 게이트), useCallContact, useJobRunner(WS+폴링), useVoiceInput(음성 루프), useVoiceRecorder(목소리 바로 녹음), useWebAudio
 │   │   ├── lib/            # api.ts, ws.ts, speech.ts(음성 인식), chatFile.ts, fontScale.ts(글자 크기), format.ts
 │   │   ├── components/     # PageHeader, ContactAvatar, CallStatusScreen, VideoStage, CallCaptions, CallControls, HistorySheet, ChatLog, TextInputBar, Toast
 │   │   └── types/          # speech.d.ts (Web Speech API ambient 타입)
 │   └── dist/               # 빌드 산출물 — FastAPI가 서빙 (gitignored, 항상 빌드)
+├── scripts/            # make_default_voices.py — 기본 목소리 8개 재생성(XTTS v2 내장 화자)
 ├── assets/             # 샘플 데이터
 │   ├── sample_photo.png
 │   ├── sample_voice.wav

@@ -34,7 +34,7 @@ from guest_store import (  # noqa: F401 (ContactLimitError·GuestNotFound 재노
     STATE_ERROR, STATE_PREPARING, STATE_READY, Contact, ContactLimitError, Guest, GuestNotFound, GuestStore,
 )
 from llm import LLMError
-from persona import parse_kakao_chat_tail, resolve_persona
+from persona import DEFAULT_STYLE_ID, parse_kakao_chat_tail, resolve_persona
 from pipeline import generate_idle_videos, run_turn, STAGE_TTS
 from media import MediaInputError, prepare_reference_audio, prepare_source_image
 from tts import TTSError
@@ -190,6 +190,8 @@ class SessionManager:
         chat_history: str,
         name: str,
         my_name: str = "",
+        speech_style: str = DEFAULT_STYLE_ID,
+        character: str = "",
     ) -> Contact:
         """연락처 폴더에 정규화한 사진·목소리를 저장하고 준비(말투 ∥ 대기 영상)를 시작한다. 바로 돌아온다.
 
@@ -197,7 +199,7 @@ class SessionManager:
             ContactLimitError: 연락처 상한.  MediaInputError: 사진이 아님·목소리 디코드 불가·말소리 3초 미만.
             GuestNotFound: 그 사이 게스트가 지워졌다(모든 데이터 지우기와 경합).
         """
-        contact = self.store.new_contact(guest, name, my_name)
+        contact = self.store.new_contact(guest, name, my_name, speech_style, character)
         try:
             prepare_source_image(source_image_data, contact.source_image)
             prepare_reference_audio(ref_audio_data, contact.ref_audio)
@@ -236,7 +238,10 @@ class SessionManager:
         try:
             # 대화가 없으면 분석하지 않는다 — 빈 [대화 기록] 정적 프롬프트 대신 이름만 넣은 기본 프롬프트(Contact.prompt)
             if parse_kakao_chat_tail(chat_history or "", PERSONA_ANALYSIS_MAX_CHARS):
-                persona = resolve_persona(chat_history, name=contact.name, my_name=contact.my_name)
+                persona = resolve_persona(
+                    chat_history, name=contact.name, my_name=contact.my_name,
+                    style=contact.speech_style, character=contact.character,
+                )
         except Exception:  # resolve_persona 는 예외를 내지 않지만, 준비가 멈추면 안 된다
             logger.exception("persona preparation failed (contact %s)", contact.id)
         with self._lock:

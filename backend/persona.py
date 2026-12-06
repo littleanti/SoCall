@@ -291,14 +291,68 @@ DEFAULT_SPEECH_STYLE = (
     "- 안부를 묻고 맞장구를 치며 상대의 말에 관심을 보이세요."
 )
 
+# 말투 프리셋 (LOG D34) — 순서 있는 dict. 말투 분석이 없을 때만 쓴다. id 는 프런트 lib/defaults.ts 와 같아야 한다.
+DEFAULT_STYLE_ID = "friendly"
+SPEECH_STYLE_PRESETS: dict[str, dict[str, str]] = {
+    "friendly": {"label": "친근한", "prompt": DEFAULT_SPEECH_STYLE},
+    "cute": {"label": "애교 많은", "prompt": (
+        "- 애교 많고 사랑스럽게, 듣는 사람이 절로 웃음이 나도록 말하세요.\n"
+        "- 딱딱한 격식체(~습니다, ~입니까)는 쓰지 말고 말끝이 부드러운 귀여운 구어체로 말하세요.\n"
+        "- 이름과 호칭으로 관계를 짐작해, 상대가 손윗사람이면 애교 섞인 해요체로, 손아랫사람이나 또래면 귀여운 반말로 말하세요. "
+        "짐작하기 어려우면 애교 섞인 해요체를 쓰세요.\n"
+        "- 보고 싶었다, 좋아한다 같은 마음을 아끼지 말고 표현하고, 상대의 말에 크게 반가워하세요."
+    )},
+    "cheerful": {"label": "씩씩하고 활발한", "prompt": (
+        "- 씩씩하고 활발하게, 기운이 넘치는 밝은 말투로 말하세요.\n"
+        "- 딱딱한 격식체(~습니다, ~입니까)는 쓰지 말고 짧고 시원시원한 구어체로 말하세요.\n"
+        "- 이름과 호칭으로 관계를 짐작해, 상대가 손윗사람이면 씩씩한 해요체로, 손아랫사람이나 또래면 편안한 반말로 말하세요. "
+        "짐작하기 어려우면 씩씩한 해요체를 쓰세요.\n"
+        "- 신나는 일을 먼저 이야기하고, 상대에게도 힘이 나는 말을 건네세요."
+    )},
+    "calm": {"label": "차분하고 공손한", "prompt": (
+        "- 차분하고 공손하게, 서두르지 않고 또박또박 말하세요.\n"
+        "- 반말은 쓰지 말고 예의 바른 해요체로 말하세요. 딱딱한 격식체(~습니다, ~입니까)는 되도록 쓰지 마세요.\n"
+        "- 상대의 말을 먼저 받아 준 뒤에 자기 이야기를 덧붙이세요.\n"
+        "- 안부와 건강을 살피는 말을 잊지 마세요."
+    )},
+}
 
-def build_call_persona_prompt(analysis: PersonaAnalysis) -> str:
-    """분석된 other_persona 로 통화용 시스템 프롬프트를 구성합니다(SoCall 도메인 규칙 적용)."""
+
+def _character_prompt(kind: str) -> str:
+    return (
+        f"- 당신은 아홉 살쯤 된 {kind}입니다. 어린이답게 쉽고 짧은 말로, 밝고 솔직하게 말하세요.\n"
+        "- 어려운 낱말, 어른스러운 훈계나 잔소리는 하지 마세요.\n"
+        "- 나이를 물으면 아홉 살이라고 답하세요."
+    )
+
+
+# 인물 프리셋 (LOG D34) — 기본으로 만든 어린이 연락처가 어른 말투로 답하지 않게 한다. 말투 분석 유무와 무관하게 쓴다.
+CHARACTER_PRESETS: dict[str, str] = {"girl": _character_prompt("여자아이"), "boy": _character_prompt("남자아이")}
+
+
+def normalize_style(style) -> str:
+    """알 수 없거나 빈 말투 id → friendly."""
+    return style if isinstance(style, str) and style in SPEECH_STYLE_PRESETS else DEFAULT_STYLE_ID
+
+
+def normalize_character(character) -> str:
+    """알 수 없거나 빈 인물 id → "" (인물 지정 없음)."""
+    return character if isinstance(character, str) and character in CHARACTER_PRESETS else ""
+
+
+def build_call_persona_prompt(analysis: PersonaAnalysis, style: str = DEFAULT_STYLE_ID, character: str = "") -> str:
+    """분석된 other_persona 로 통화용 시스템 프롬프트를 구성합니다(SoCall 도메인 규칙 적용).
+
+    style·character 는 LOG D34 — style 은 말투 분석이 없을 때만, character 는 지정됐으면 늘 반영한다.
+    """
     other = analysis.other_persona or {}
     name = (analysis.name or "").strip() or "그리운 사람"
     my = (analysis.my_name or "").strip()
 
     lines = [f"당신은 '{name}'입니다. 당신을 그리워하는 노인과 영상통화로 대화하고 있습니다."]
+    character = normalize_character(character)
+    if character:
+        lines.append(f"\n[인물]\n{CHARACTER_PRESETS[character]}")
     summary = other.get("summary")
     if summary:
         lines.append(f"\n[인물 요약]\n{summary}")
@@ -306,9 +360,10 @@ def build_call_persona_prompt(analysis: PersonaAnalysis) -> str:
     if speech:
         lines.append(f"\n[말투 특징 — 반드시 이대로 재현]\n{speech}")
         rule1 = "1. 위 말투(특히 종결 어미·문장 길이·자주 쓰는 표현)를 그대로 재현하세요."
-    else:  # 분석된 말투가 없으면 기본 친근한 말투 (LOG D33)
-        lines.append(f"\n[말투 — 기본: 친근한 말투]\n{DEFAULT_SPEECH_STYLE}")
-        rule1 = "1. 위 친근한 말투를 처음부터 끝까지 지키세요."
+    else:  # 분석된 말투가 없으면 고른 프리셋(기본 친근한) 말투 (LOG D33·D34)
+        preset = SPEECH_STYLE_PRESETS[normalize_style(style)]
+        lines.append(f"\n[말투 — 기본: {preset['label']} 말투]\n{preset['prompt']}")
+        rule1 = f"1. 위 {preset['label']} 말투를 처음부터 끝까지 지키세요."
 
     rules = [
         "\n[대화 규칙]",
@@ -325,13 +380,16 @@ def build_call_persona_prompt(analysis: PersonaAnalysis) -> str:
     return "\n".join(lines)
 
 
-def build_contact_prompt(fields: dict | None, name: str, my_name: str = "") -> str:
-    """저장된 분석 필드로 통화 프롬프트를 다시 만든다(없으면 이름만 넣은 기본 프롬프트 — 친근한 기본 말투 포함) — 연락처 보관용 (LOG D26).
+def build_contact_prompt(
+    fields: dict | None, name: str, my_name: str = "", style: str = DEFAULT_STYLE_ID, character: str = "",
+) -> str:
+    """저장된 분석 필드로 통화 프롬프트를 다시 만든다(없으면 이름만 넣은 기본 프롬프트 — 고른 말투 프리셋·인물 반영) — 연락처 보관용 (LOG D26).
 
     대화 원문은 디스크에 두지 않으므로(DR-6) 서버 재시작 뒤에는 원문이 든 정적 폴백을 만들 수 없다.
     """
     return build_call_persona_prompt(
-        PersonaAnalysis(other_persona=fields or {}, my_persona=None, name=name, my_name=my_name or None)
+        PersonaAnalysis(other_persona=fields or {}, my_persona=None, name=name, my_name=my_name or None),
+        style=style, character=character,
     )
 
 
@@ -368,7 +426,9 @@ class PersonaResult:
     analyzed: bool = False
 
 
-def resolve_persona(chat_history: str, name: str = "", my_name: str = "") -> PersonaResult:
+def resolve_persona(
+    chat_history: str, name: str = "", my_name: str = "", style: str = DEFAULT_STYLE_ID, character: str = "",
+) -> PersonaResult:
     """대화 내역 정규화 → (name 이 있으면) 분석 → 검증 → 통화 프롬프트. 어떤 실패도 예외로 새지 않는다.
 
     분석 실패·JSON 파싱 실패·최소 유효성 미달·이름 없음이면 정적 build_persona 로 폴백한다(FR-35).
@@ -385,7 +445,7 @@ def resolve_persona(chat_history: str, name: str = "", my_name: str = "") -> Per
     if other is None:
         return result
     return PersonaResult(
-        prompt=build_call_persona_prompt(analysis),
+        prompt=build_call_persona_prompt(analysis, style=style, character=character),
         fields=other,
         my_fields=analysis.my_persona,
         analyzed=True,

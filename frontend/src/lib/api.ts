@@ -86,6 +86,10 @@ export interface Contact {
   state: 'preparing' | 'ready' | 'error';
   persona_done: boolean;
   persona_analyzed: boolean;
+  /** 대화를 넣지 않았을 때의 말투 id(LOG D34) — friendly·cute·cheerful·calm */
+  speech_style: string;
+  /** 기본으로 만든 아이(girl·boy), 내 자료로 만들었으면 빈 문자열 (LOG D34) */
+  character: string;
   idle_done: number;
   idle_total: number;
   error?: string;

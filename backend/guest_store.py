@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from threading import RLock
 
 from config import IDLE_VIDEO_COUNT, MAX_CONTACTS_PER_GUEST
-from persona import build_contact_prompt
+from persona import DEFAULT_STYLE_ID, build_contact_prompt, normalize_character, normalize_style
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +67,8 @@ class Contact:
     dir: str
     name: str
     my_name: str = ""
+    speech_style: str = DEFAULT_STYLE_ID   # 말투 프리셋 id — 분석된 말투가 없을 때만 쓴다 (LOG D34)
+    character: str = ""                    # 인물 프리셋 id("girl"/"boy"/"") — 기본으로 만든 어린이 연락처 (LOG D34)
     created_at: float = field(default_factory=time.time)
     last_called_at: float | None = None
     call_count: int = 0
@@ -102,11 +104,14 @@ class Contact:
         """통화 프롬프트 — 메모리 프롬프트 > 저장된 분석 필드 > 이름만 넣은 기본 프롬프트."""
         if self.runtime_prompt:
             return self.runtime_prompt
-        return build_contact_prompt(self.persona_fields if self.persona_analyzed else None, self.name, self.my_name)
+        return build_contact_prompt(self.persona_fields if self.persona_analyzed else None, self.name, self.my_name,
+            style=self.speech_style, character=self.character,
+        )
 
     def to_json(self) -> dict:
         return {
             "id": self.id, "name": self.name, "my_name": self.my_name,
+            "speech_style": self.speech_style, "character": self.character,
             "created_at": self.created_at, "last_called_at": self.last_called_at, "call_count": self.call_count,
             "state": self.state, "error": self.error,
             "persona_done": self.persona_done, "persona_analyzed": self.persona_analyzed,
@@ -118,6 +123,7 @@ class Contact:
         """API 응답용 — 분석 필드·프롬프트는 싣지 않는다(DR-6/7)."""
         out = {
             "id": self.id, "name": self.name, "my_name": self.my_name,
+            "speech_style": self.speech_style, "character": self.character,
             "state": self.state, "persona_done": self.persona_done, "persona_analyzed": self.persona_analyzed,
             "idle_done": self.idle_done, "idle_total": self.idle_total,
             "created_at": self.created_at, "last_called_at": self.last_called_at, "call_count": self.call_count,
@@ -132,6 +138,7 @@ class Contact:
         return cls(
             id=os.path.basename(path), guest_id=guest_id, dir=path,
             name=str(data.get("name") or ""), my_name=str(data.get("my_name") or ""),
+            speech_style=normalize_style(data.get("speech_style")), character=normalize_character(data.get("character")),
             created_at=float(data.get("created_at") or 0.0),
             last_called_at=data.get("last_called_at"), call_count=int(data.get("call_count") or 0),
             state=data.get("state") if data.get("state") in (STATE_PREPARING, STATE_READY, STATE_ERROR) else STATE_ERROR,
@@ -349,7 +356,9 @@ class GuestStore:
             items = list(self._load_contacts_locked(gid).values())
         return sorted(items, key=lambda c: (c.last_called_at or 0.0, c.created_at), reverse=True)
 
-    def new_contact(self, guest: Guest, name: str, my_name: str = "") -> Contact:
+    def new_contact(
+        self, guest: Guest, name: str, my_name: str = "", speech_style: str = DEFAULT_STYLE_ID, character: str = "",
+    ) -> Contact:
         """폴더를 만들고 캐시에 등록한다. contact.json 은 미디어를 저장한 뒤 save_contact 로 쓴다.
 
         Raises:
@@ -364,7 +373,8 @@ class GuestStore:
             cid = uuid.uuid4().hex[:12]
             path = os.path.join(guest.dir, "contacts", cid)
             os.makedirs(path, exist_ok=True)
-            contact = Contact(id=cid, guest_id=guest.id, dir=path, name=name, my_name=my_name)
+            contact = Contact(id=cid, guest_id=guest.id, dir=path, name=name, my_name=my_name,
+                              speech_style=normalize_style(speech_style), character=normalize_character(character))
             contacts[cid] = contact
         return contact
 

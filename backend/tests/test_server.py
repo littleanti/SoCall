@@ -312,6 +312,37 @@ class ContactFlowTests(TempDirCase):
             time.sleep(0.02)
         self.fail(f"contact state {want} not reached: {body}")
 
+    def test_style_and_character_form_fields(self):
+        calls = []
+        real = session_manager.resolve_persona
+        session_manager.resolve_persona.side_effect = lambda *a, **k: (calls.append(k), real.return_value)[1]
+        self.addCleanup(setattr, session_manager.resolve_persona, "side_effect", None)
+        with self.client as client:
+            c = self.create(client, speech_style="calm", character="girl")
+            self.assertEqual((c["speech_style"], c["character"]), ("calm", "girl"))
+            self.wait_contact(c["id"], "ready")
+            # 알 수 없는 값·빈값은 400 이 아니라 기본값
+            d = self.create(client, speech_style="nope", character="robot")
+            self.assertEqual((d["speech_style"], d["character"]), ("friendly", ""))
+            e = self.create(client)
+            self.assertEqual((e["speech_style"], e["character"]), ("friendly", ""))
+            self.wait_contact(d["id"], "ready")
+            self.wait_contact(e["id"], "ready")
+            # 목록·상세에도 실린다
+            got = client.get(f"/api/contacts/{c['id']}").json()["contact"]
+            self.assertEqual((got["speech_style"], got["character"]), ("calm", "girl"))
+        styles = sorted((k["style"], k["character"]) for k in calls)
+        self.assertEqual(styles, [("calm", "girl"), ("friendly", ""), ("friendly", "")])
+
+    def test_chatless_first_call_uses_style_and_character(self):
+        with self.client as client:
+            c = self.create(client, chat_history="", speech_style="cheerful", character="boy")
+            self.wait_contact(c["id"], "ready")
+            sid = client.post(f"/api/contacts/{c['id']}/call").json()["session_id"]
+        prompt = server.manager.get_session(sid).persona
+        self.assertIn("[말투 — 기본: 씩씩하고 활발한 말투]", prompt)
+        self.assertIn("남자아이", prompt)
+
     def test_first_call_mirrors_preparation_then_recall_is_instant(self):
         self.gate.clear()
         with self.client as client:

@@ -105,6 +105,49 @@ class GuestStoreTests(unittest.TestCase):
         for key in ("idle_version", "idle_migrate_failures"):
             self.assertNotIn(key, loaded_old.public())           # 응답 형식은 그대로
 
+    def test_style_and_character_persist_public_and_drive_prompt(self):
+        g = self.store.create_guest()
+        c = self.store.new_contact(g, "지우", "할머니", "cute", "girl")
+        self.store.save_contact(c)
+        for source in (c, GuestStore(self.root).get_contact(g.id, c.id)):
+            self.assertEqual((source.speech_style, source.character), ("cute", "girl"))
+            pub = source.public()
+            self.assertEqual((pub["speech_style"], pub["character"]), ("cute", "girl"))
+            self.assertIn("[말투 — 기본: 애교 많은 말투]", source.prompt())
+            self.assertIn("[인물]", source.prompt())
+        with open(os.path.join(c.dir, "contact.json"), encoding="utf-8") as f:
+            on_disk = json.load(f)
+        self.assertEqual((on_disk["speech_style"], on_disk["character"]), ("cute", "girl"))
+
+    def test_old_contact_file_loads_with_defaults(self):
+        g = self.store.create_guest()
+        old = self._contact(g, "예전")
+        path = os.path.join(old.dir, "contact.json")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        del data["speech_style"], data["character"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        loaded = GuestStore(self.root).get_contact(g.id, old.id)
+        self.assertEqual((loaded.speech_style, loaded.character), ("friendly", ""))
+        self.assertEqual((loaded.public()["speech_style"], loaded.public()["character"]), ("friendly", ""))
+        self.assertIn("[말투 — 기본: 친근한 말투]", loaded.prompt())
+        self.assertNotIn("[인물]", loaded.prompt())
+
+    def test_unknown_values_are_normalized(self):
+        g = self.store.create_guest()
+        c = self.store.new_contact(g, "가", "", "zzz", "robot")
+        self.assertEqual((c.speech_style, c.character), ("friendly", ""))
+        self.store.save_contact(c)
+        path = os.path.join(c.dir, "contact.json")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        data["speech_style"], data["character"] = 7, ["x"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        loaded = GuestStore(self.root).get_contact(g.id, c.id)
+        self.assertEqual((loaded.speech_style, loaded.character), ("friendly", ""))
+
     def test_contact_limit_and_order(self):
         g = self.store.create_guest()
         with mock.patch.object(guest_store, "MAX_CONTACTS_PER_GUEST", 2):

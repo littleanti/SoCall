@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import persona  # noqa: E402
 from llm import LLMError  # noqa: E402
 from persona import (  # noqa: E402
-    DEFAULT_SPEECH_STYLE, PersonaAnalysis, build_contact_prompt, build_persona, extract_json, extract_other_fields, parse_kakao_chat_tail, resolve_persona,
+    CHARACTER_PRESETS, DEFAULT_SPEECH_STYLE, SPEECH_STYLE_PRESETS, PersonaAnalysis, build_contact_prompt, build_persona, extract_json, extract_other_fields, parse_kakao_chat_tail, resolve_persona,
 )
 
 
@@ -148,6 +148,89 @@ class DefaultSpeechStyleTests(unittest.TestCase):
         self.assertNotIn(self.HEADER, p)
         self.assertNotIn(DEFAULT_SPEECH_STYLE, p)
         self.assertIn("1. 대화 기록의 말투와 단어 선택을 재현하세요.", p)
+
+
+class StylePresetTests(unittest.TestCase):
+    def test_presets_are_ordered_with_friendly_first(self):
+        self.assertEqual(list(SPEECH_STYLE_PRESETS), ["friendly", "cute", "cheerful", "calm"])
+        self.assertEqual(SPEECH_STYLE_PRESETS["friendly"]["prompt"], DEFAULT_SPEECH_STYLE)
+        self.assertEqual([p["label"] for p in SPEECH_STYLE_PRESETS.values()],
+                         ["친근한", "애교 많은", "씩씩하고 활발한", "차분하고 공손한"])
+
+    def test_each_preset_block_and_rule1(self):
+        for sid, preset in SPEECH_STYLE_PRESETS.items():
+            with self.subTest(style=sid):
+                p = build_contact_prompt(None, "손주", "할머니", style=sid)
+                self.assertIn(f"[말투 — 기본: {preset['label']} 말투]", p)
+                for line in preset["prompt"].splitlines():
+                    self.assertIn(line, p)
+                self.assertIn(f"1. 위 {preset['label']} 말투를 처음부터 끝까지 지키세요.", p)
+                self.assertIn("'할머니'", p)
+                for other, op in SPEECH_STYLE_PRESETS.items():
+                    if other != sid:
+                        self.assertNotIn(f"[말투 — 기본: {op['label']} 말투]", p)
+
+    def test_unknown_or_empty_style_is_friendly(self):
+        want = build_contact_prompt(None, "손주", "할머니")
+        for bad in ("", "nope", None, 3):
+            with self.subTest(style=bad):
+                self.assertEqual(build_contact_prompt(None, "손주", "할머니", style=bad), want)
+                self.assertEqual(persona.normalize_style(bad), "friendly")
+
+    def test_speech_summary_ignores_style(self):
+        fields = {"speech_level": "반말(~야, ~지)"}
+        base = build_contact_prompt(fields, "엄마", "철수")
+        for sid in SPEECH_STYLE_PRESETS:
+            with self.subTest(style=sid):
+                self.assertEqual(build_contact_prompt(fields, "엄마", "철수", style=sid), base)
+
+    def test_summary_only_uses_chosen_style(self):
+        p = build_contact_prompt({"summary": "다정한 할머니"}, "할머니", "", style="calm")
+        self.assertIn("[말투 — 기본: 차분하고 공손한 말투]", p)
+        self.assertIn("[인물 요약]", p)
+
+
+class CharacterPresetTests(unittest.TestCase):
+    BLOCK = "[인물]"
+
+    def test_character_block_for_girl_and_boy(self):
+        for cid, kind in (("girl", "여자아이"), ("boy", "남자아이")):
+            with self.subTest(character=cid):
+                p = build_contact_prompt(None, "지우", "할머니", character=cid)
+                self.assertIn(self.BLOCK, p)
+                self.assertIn(f"- 당신은 아홉 살쯤 된 {kind}입니다. 어린이답게 쉽고 짧은 말로, 밝고 솔직하게 말하세요.", p)
+                self.assertIn("- 어려운 낱말, 어른스러운 훈계나 잔소리는 하지 마세요.", p)
+                self.assertIn("- 나이를 물으면 아홉 살이라고 답하세요.", p)
+                self.assertEqual(p.count(CHARACTER_PRESETS[cid]), 1)
+                # 정체 문장 바로 뒤, 말투 블록 앞
+                self.assertLess(p.index("당신은 '지우'입니다"), p.index(self.BLOCK))
+                self.assertLess(p.index(self.BLOCK), p.index("[말투 — 기본:"))
+
+    def test_no_or_unknown_character_adds_nothing(self):
+        want = build_contact_prompt(None, "지우", "할머니")
+        for bad in ("", "robot", None):
+            with self.subTest(character=bad):
+                p = build_contact_prompt(None, "지우", "할머니", character=bad)
+                self.assertEqual(p, want)
+                self.assertNotIn(self.BLOCK, p)
+                self.assertEqual(persona.normalize_character(bad), "")
+
+    def test_character_combined_with_analysed_fields(self):
+        fields = {"summary": "다정한 엄마", "speech_level": "반말(~야, ~지)"}
+        p = build_contact_prompt(fields, "엄마", "철수", style="cute", character="girl")
+        self.assertIn(self.BLOCK, p)
+        self.assertIn("[말투 특징 — 반드시 이대로 재현]", p)
+        self.assertLess(p.index(self.BLOCK), p.index("[인물 요약]"))
+        self.assertNotIn("[말투 — 기본:", p)
+        self.assertIn("1. 위 말투(특히 종결 어미·문장 길이·자주 쓰는 표현)를 그대로 재현하세요.", p)
+
+    def test_resolve_persona_passes_style_and_character(self):
+        other = {"summary": "다정한 엄마"}   # 말투 필드 없음 → 프리셋이 쓰인다
+        with mock.patch.object(persona, "analyze_persona", return_value=_analysis(other)):
+            r = resolve_persona("[엄마] 밥 먹었니", name="엄마", style="cheerful", character="boy")
+        self.assertTrue(r.analyzed)
+        self.assertIn("[말투 — 기본: 씩씩하고 활발한 말투]", r.prompt)
+        self.assertIn("남자아이", r.prompt)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ from config import (
     WARMUP_ON_START,
 )
 from guest_store import Guest
+from persona import normalize_character, normalize_style
 from session_manager import (
     ContactLimitError, ContactNotFound, GuestNotFound, Job, Session, SessionManager, SessionNotReady,
 )
@@ -396,9 +397,11 @@ async def create_contact(
     request: Request,
     photo: UploadFile = File(...),
     audio: UploadFile = File(...),
-    chat_history: str = Form(""),      # 선택 — 없으면 이름만 넣은 기본 프롬프트(친근한 기본 말투)
+    chat_history: str = Form(""),      # 선택 — 없으면 이름만 넣은 기본 프롬프트(고른 말투 프리셋 — 기본 친근한)
     name: str = Form(""),              # 상대방(아바타) 이름 — 필수
     my_name: str = Form(""),           # 대화 속 나의 이름 — 선택(이중 분석·호칭)
+    speech_style: str = Form(""),      # 선택 — 말투 프리셋 id. 모르는 값·빈값은 friendly (LOG D34)
+    character: str = Form(""),         # 선택 — "girl"/"boy"(기본 어린이), 모르는 값·빈값은 "" (LOG D34)
 ):
     """연락처 만들기 — 업로드를 검증·정규화해 저장하고 바로 돌려준다. 말투·대기 영상 준비는 백그라운드."""
     guest = _guest(request.cookies)
@@ -419,6 +422,7 @@ async def create_contact(
     try:
         contact = await run_in_threadpool(
             manager.create_contact, guest, photo_data, audio_data, chat_history, name, my_name,
+            normalize_style(speech_style), normalize_character(character),
         )
     except ContactLimitError:
         return _error(f"연락처는 {MAX_CONTACTS_PER_GUEST}명까지 만들 수 있어요. 안 쓰는 연락처를 지워 주세요.", 409)

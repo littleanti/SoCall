@@ -29,6 +29,7 @@
 | M14 | 통화 화면 영상통화형 레이아웃 + 음소거 | ✅ (실기기 확인 대기) | D28, D29 |
 | M15 | 응답 속도 최대화 + idle 자연스러운 연결 | ✅ 완료 (2026-12-05) | D30, D31, D32 |
 | M16 | 연락처 만들기 편의 — 바로 녹음 · 기본 사진 · 기본 말투 | ✅ 완료 (2026-12-06) | D33 |
+| M17 | 기본으로 바로 만들기 — 첫 화면 선택 · 어린이 기본 사진/목소리 · 말투 프리셋 | ✅ 완료 (2026-12-06) | D34 |
 
 ## M00 — 프로토타입 → FastAPI 이전 ✅ 완료 (2026-06-08)
 - [x] Streamlit 프로토타입: Ollama → XTTS v2 → SadTalker (D2)
@@ -139,6 +140,14 @@
 - [x] 16b 기본 사진 — `public/defaults/{female,male}.jpg`(Gemini 웹 앱에서 생성한 가상 인물 얼굴 클로즈업, 1024² JPEG 159,483·167,931B), ② 단계 선택 칸(받기 실패 시 숨김)
 - [x] 16c 기본 말투 '친근한' — `persona.DEFAULT_SPEECH_STYLE` 프롬프트 블록(분석이 없을 때), 화면 문구 "친근한 말투" 2곳
 - [x] 16d 검증 — unittest 218 OK(211 → +7) · `tsc --noEmit` 0 · `npm run build` 통과, live(녹음 형식 파일 + 기본 사진 2장 → 연락처 ready·idle 1/1), Playwright 녹음 흐름(가짜 마이크). 독립 리뷰(APPROVE with comments — MEDIUM 2 + LOW 수정 반영) 뒤 재검증 backend unittest 218 OK · tsc 0 · build 통과 · 브라우저 재확인, 상세는 LOG D33
+
+## M17 — 기본으로 바로 만들기 ✅ 완료 (2026-12-06)
+> 사용자 요청(2026-12-06): 샘플 사진을 어린이로, 어린이 기본 목소리, 첫 화면에서 기본/내 자료 선택, 목소리·말투도 여러 개
+- [x] 17a 말투 프리셋·인물 프리셋(백엔드) — `SPEECH_STYLE_PRESETS` 4종 · `CHARACTER_PRESETS` · `style`·`character` 인자 · `Contact.speech_style`·`character` · `POST /api/contacts` 두 필드 · 테스트 +14(232) — LOG D34
+- [x] 17b 기본 목소리 8개(어린이 4 · 어른 4) + 생성 스크립트 — `scripts/make_default_voices.py`(두 문장 덩어리 합성 · 말 빠르기 검사 · `--only`), `voices/{girl,boy,female,male}-{1,2}.mp3`(어른은 변조 없음), F0·길이·받아쓰기 측정(귀로는 듣지 않음 — boy-2 파일 227.8Hz로 기준 230 미달, LOG D34)
+- [x] 17c 어린이 사진 2장 추가 — `girl.jpg`(153,799B)·`boy.jpg`(127,306B)(Gemini 웹 생성, 1024² JPEG), 여성·남성 사진(`female.jpg`·`male.jpg`)은 유지
+- [x] 17d 첫 화면 선택 + 기본 경로(누구로 4칸 → 목소리 → 말투 → 이름) + 내 자료 경로 손질(② 기본 사진 칸 제거 · ④ 말투 고르기) — `lib/defaults.ts`, `routes/newContact/*`, `ContactPage` 문구
+- [x] 17e 검증 · 독립 리뷰 · 문서 — unittest 232 OK · tsc 0 · build 통과(최종 번들 `index-BOc4B0ou.js`), live(기본 경로 5건 + 말투·F0), Playwright 두 경로, 독립 리뷰 APPROVE(MEDIUM 1 + LOW 10 중 9 수정·1 받아들임) 뒤 재검증, WIREFRAMES · README 반영
 
 ## 검증 기준 (PRD Acceptance 매핑)
 - A1~A3 LLM 경로 → M5 live(§5a) · A4 모바일 재생 → §5b · A5 딥링크/WS → §5c
