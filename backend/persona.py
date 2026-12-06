@@ -282,6 +282,16 @@ def analyze_persona(conversation: str, name: str, my_name: str | None = None) ->
     return PersonaAnalysis(other_persona=other, my_persona=mine, name=name, my_name=my_name, raw=raw)
 
 
+# 말투 분석이 없을 때(대화 내역 미제공) 쓰는 기본 말투 — 친근한 말투 (LOG D33)
+DEFAULT_SPEECH_STYLE = (
+    "- 가족이나 오랜 친구에게 말하듯 친근하고 다정하게 말하세요.\n"
+    "- 딱딱한 격식체(~습니다, ~입니까)는 쓰지 말고 부드러운 구어체로 말하세요.\n"
+    "- 이름과 호칭으로 관계를 짐작해, 상대가 손윗사람이면 다정한 해요체로, 손아랫사람이면 편안한 반말로 말하세요. "
+    "짐작하기 어려우면 다정한 해요체를 쓰세요.\n"
+    "- 안부를 묻고 맞장구를 치며 상대의 말에 관심을 보이세요."
+)
+
+
 def build_call_persona_prompt(analysis: PersonaAnalysis) -> str:
     """분석된 other_persona 로 통화용 시스템 프롬프트를 구성합니다(SoCall 도메인 규칙 적용)."""
     other = analysis.other_persona or {}
@@ -295,10 +305,14 @@ def build_call_persona_prompt(analysis: PersonaAnalysis) -> str:
     speech = speech_summary(other)
     if speech:
         lines.append(f"\n[말투 특징 — 반드시 이대로 재현]\n{speech}")
+        rule1 = "1. 위 말투(특히 종결 어미·문장 길이·자주 쓰는 표현)를 그대로 재현하세요."
+    else:  # 분석된 말투가 없으면 기본 친근한 말투 (LOG D33)
+        lines.append(f"\n[말투 — 기본: 친근한 말투]\n{DEFAULT_SPEECH_STYLE}")
+        rule1 = "1. 위 친근한 말투를 처음부터 끝까지 지키세요."
 
     rules = [
         "\n[대화 규칙]",
-        "1. 위 말투(특히 종결 어미·문장 길이·자주 쓰는 표현)를 그대로 재현하세요.",
+        rule1,
         "2. 답변은 2문장 이내로 짧게 하세요(문장 스타일이 길더라도 통화에서는 짧게).",
         "3. 따뜻하고 공감하며 안심시키는 태도를 유지하세요.",
         "4. 음성으로 읽히므로 이모지·괄호·별표(*)·특수기호를 쓰지 말고 순수한 말로만 답하세요.",
@@ -312,7 +326,7 @@ def build_call_persona_prompt(analysis: PersonaAnalysis) -> str:
 
 
 def build_contact_prompt(fields: dict | None, name: str, my_name: str = "") -> str:
-    """저장된 분석 필드로 통화 프롬프트를 다시 만든다(없으면 이름만 넣은 기본 프롬프트) — 연락처 보관용 (LOG D26).
+    """저장된 분석 필드로 통화 프롬프트를 다시 만든다(없으면 이름만 넣은 기본 프롬프트 — 친근한 기본 말투 포함) — 연락처 보관용 (LOG D26).
 
     대화 원문은 디스크에 두지 않으므로(DR-6) 서버 재시작 뒤에는 원문이 든 정적 폴백을 만들 수 없다.
     """

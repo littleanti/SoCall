@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import persona  # noqa: E402
 from llm import LLMError  # noqa: E402
 from persona import (  # noqa: E402
-    PersonaAnalysis, extract_json, extract_other_fields, parse_kakao_chat_tail, resolve_persona,
+    DEFAULT_SPEECH_STYLE, PersonaAnalysis, build_contact_prompt, build_persona, extract_json, extract_other_fields, parse_kakao_chat_tail, resolve_persona,
 )
 
 
@@ -82,6 +82,72 @@ class ResolvePersonaTests(unittest.TestCase):
         with mock.patch.object(persona, "analyze_persona", side_effect=RuntimeError("boom")):
             r = resolve_persona("[엄마] 밥 먹었니", name="엄마")
         self.assertFalse(r.analyzed)
+
+
+class DefaultSpeechStyleTests(unittest.TestCase):
+    HEADER = "[말투 — 기본: 친근한 말투]"
+    OLD_HEADER = "[말투 특징 — 반드시 이대로 재현]"
+    NEW_RULE1 = "1. 위 친근한 말투를 처음부터 끝까지 지키세요."
+    OLD_RULE1 = "1. 위 말투(특히 종결 어미·문장 길이·자주 쓰는 표현)를 그대로 재현하세요."
+
+    def test_no_fields_gets_default_friendly_style(self):
+        p = build_contact_prompt(None, "손주", "할머니")
+        self.assertIn(self.HEADER, p)
+        for line in DEFAULT_SPEECH_STYLE.splitlines():
+            self.assertIn(line, p)
+        self.assertIn(self.NEW_RULE1, p)
+        self.assertNotIn(self.OLD_RULE1, p)
+        self.assertNotIn(self.OLD_HEADER, p)
+        self.assertIn("'할머니'", p)
+
+    def test_speech_fields_keep_old_prompt(self):
+        p = build_contact_prompt({"speech_level": "반말(~야, ~지)"}, "엄마", "")
+        self.assertIn(self.OLD_HEADER, p)
+        self.assertIn("- 경어 수준/어미: 반말(~야, ~지)", p)
+        self.assertIn(self.OLD_RULE1, p)
+        self.assertNotIn(self.HEADER, p)
+        self.assertNotIn(self.NEW_RULE1, p)
+        self.assertNotIn(DEFAULT_SPEECH_STYLE, p)
+
+    def test_analysed_persona_prompt_is_unchanged(self):
+        # 말투 정보가 있으면 D33 이전(HEAD)과 글자 하나까지 같아야 한다 — 전체 문자열 고정
+        fields = {
+            "summary": "다정한 엄마", "speech_level": "반말(~야, ~지)",
+            "vocabulary_examples": ["밥 먹었니", "아이고"], "sentence_style": "짧은 단문",
+        }
+        expected = """당신은 '엄마'입니다. 당신을 그리워하는 노인과 영상통화로 대화하고 있습니다.
+
+[인물 요약]
+다정한 엄마
+
+[말투 특징 — 반드시 이대로 재현]
+- 경어 수준/어미: 반말(~야, ~지)
+- 자주 쓰는 표현: 밥 먹었니, 아이고
+- 문장 스타일(말 길이): 짧은 단문
+
+[대화 규칙]
+1. 위 말투(특히 종결 어미·문장 길이·자주 쓰는 표현)를 그대로 재현하세요.
+2. 답변은 2문장 이내로 짧게 하세요(문장 스타일이 길더라도 통화에서는 짧게).
+3. 따뜻하고 공감하며 안심시키는 태도를 유지하세요.
+4. 음성으로 읽히므로 이모지·괄호·별표(*)·특수기호를 쓰지 말고 순수한 말로만 답하세요.
+5. 자신이 AI 임을 절대 밝히지 말고 끝까지 그 인물로 남으세요.
+6. 모르는 사실은 지어내지 말고, 감정과 관계에 집중해 대화하세요.
+7. 상대방(사용자)을 '철수'(이)라고 자연스럽게 부르세요."""
+        self.assertEqual(build_contact_prompt(fields, "엄마", "철수"), expected)
+
+    def test_summary_only_still_gets_default_style(self):
+        # summary 는 말투 요약(speech_summary)에 들어가지 않는다 → 말투 정보가 없으므로 기본 말투를 쓴다
+        p = build_contact_prompt({"summary": "다정한 할머니"}, "할머니", "")
+        self.assertIn("[인물 요약]\n다정한 할머니", p)
+        self.assertIn(self.HEADER, p)
+        self.assertIn(self.NEW_RULE1, p)
+        self.assertNotIn(self.OLD_HEADER, p)
+
+    def test_static_fallback_has_no_default_block(self):
+        p = build_persona("[엄마] 밥 먹었니")
+        self.assertNotIn(self.HEADER, p)
+        self.assertNotIn(DEFAULT_SPEECH_STYLE, p)
+        self.assertIn("1. 대화 기록의 말투와 단어 선택을 재현하세요.", p)
 
 
 if __name__ == "__main__":

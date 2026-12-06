@@ -30,9 +30,10 @@ SoCall/
 │   ├── index.html
 │   ├── package.json
 │   ├── vite.config.ts      # base:'/', dev proxy(/api·/media·/ws → :8000)
+│   ├── public/defaults/    # 연락처 만들기의 기본 사진 female.jpg·male.jpg (AI가 만든 가상 인물)
 │   ├── src/
 │   │   ├── routes/         # Welcome(게스트 시작)·Home(연락처)·NewContact(4단계)·Contact(프로필)·Settings·CallPage
-│   │   ├── hooks/          # useGuest(게스트 게이트), useCallContact, useJobRunner(WS+폴링), useVoiceInput(음성 루프), useWebAudio
+│   │   ├── hooks/          # useGuest(게스트 게이트), useCallContact, useJobRunner(WS+폴링), useVoiceInput(음성 루프), useVoiceRecorder(목소리 바로 녹음), useWebAudio
 │   │   ├── lib/            # api.ts, ws.ts, speech.ts(음성 인식), chatFile.ts, fontScale.ts(글자 크기), format.ts
 │   │   ├── components/     # PageHeader, ContactAvatar, CallStatusScreen, VideoStage, CallCaptions, CallControls, HistorySheet, ChatLog, TextInputBar, Toast
 │   │   └── types/          # speech.d.ts (Web Speech API ambient 타입)

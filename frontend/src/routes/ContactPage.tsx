@@ -138,7 +138,7 @@ export default function ContactPage() {
           <li className="flex items-start gap-3 px-4 py-3.5">
             <span aria-hidden>💬</span>
             <span className="text-slate-800">
-              {contact.persona_analyzed ? '나눈 대화에서 말투를 익혔어요' : '기본 말투로 이야기해요'}
+              {contact.persona_analyzed ? '나눈 대화에서 말투를 익혔어요' : '친근한 말투로 이야기해요'}
             </span>
           </li>
           {contact.my_name && (

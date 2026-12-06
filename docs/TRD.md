@@ -312,11 +312,12 @@ GeminiClient.generate(system, messages, json_mode=False, max_output_tokens=512, 
 frontend/src/
 ├── main.tsx · App.tsx · index.css
 ├── lib/ api.ts · ws.ts · speech.ts · chatFile.ts · fontScale.ts · format.ts
-├── hooks/ useGuest.tsx · useCallContact.ts · useTwoStep.ts · useSessionSocket.ts · useSessionPrep.ts · useJobRunner.ts · useVoiceInput.ts · useWebAudio.ts
-├── components/ PageHeader.tsx · ContactAvatar.tsx · icons.tsx · CallStatusScreen.tsx · VideoStage.tsx · CallCaptions.tsx · CallControls.tsx · HistorySheet.tsx · ChatLog.tsx · TextInputBar.tsx · Toast.tsx
+├── hooks/ useGuest.tsx · useCallContact.ts · useTwoStep.ts · useSessionSocket.ts · useSessionPrep.ts · useJobRunner.ts · useVoiceInput.ts · useVoiceRecorder.ts · useWebAudio.ts
+├── components/ PageHeader.tsx(`backDisabled` 선택 속성, D33) · ContactAvatar.tsx · icons.tsx · CallStatusScreen.tsx · VideoStage.tsx · CallCaptions.tsx · CallControls.tsx · HistorySheet.tsx · ChatLog.tsx · TextInputBar.tsx · Toast.tsx
 ├── routes/ WelcomePage.tsx · HomePage.tsx · NewContactPage.tsx · ContactPage.tsx · SettingsPage.tsx · CallPage.tsx
 └── types/ speech.d.ts
 ```
+- 정적 파일 `frontend/public/defaults/{female,male}.jpg` — 연락처 만들기 ② 단계의 기본 사진(1024×1024 JPEG, Gemini 웹 앱에서 생성한 가상 인물 — LOG D33). Vite가 빌드 때 `dist/defaults/`로 복사하고 FastAPI가 SPA 정적 파일로 서빙한다.
 - 게스트 게이트(`App.tsx`): `useGuest().status` — `loading`(스플래시) · `offline`("다시 시도") · `none`(→ `/welcome`) · `guest`(`/welcome`이면 → `/`). 다른 요청이 401을 받으면 `markGone()`으로 `none`(→ 시작 화면).
 - 키보드(D28): `index.html` viewport `interactive-widget=resizes-content` — Android Chrome에서 가상 키보드가 열리면 레이아웃 높이(`dvh`)가 줄어 통화 화면 입력창·마법사 하단 고정 버튼이 키보드 위에 남는다. iOS Safari는 무시(화면을 밀어 올림), 데스크톱은 영향 없음.
 - 글자 크기(`lib/fontScale.ts`): `<html>` font-size 100·112.5·125%(rem 기반 Tailwind 전체가 함께 커짐), `localStorage socall.fontScale`, `main.tsx`가 첫 렌더 전에 적용.
@@ -385,7 +386,7 @@ python backend/server.py                        # repo 루트에서, :8000
 - 남용: 게스트 생성은 누구나 가능 → 연락처 20명·업로드 상한·30일 만료로 디스크 사용을 묶는다. 공개 배포 시 생성 속도 제한 필요(PRD R11).
 
 ## 10. 테스트 전략
-- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10), `test_media.py`(사진 정규화·무음 검출·참조 음성·m4a(색인 끝 포함)·겹침 병합·팰린드롬 16), `test_tts.py`(텍스트 정규화·후처리 4), `test_guest_store.py`(저장 왕복·ID 형식·디스크에 프롬프트/대화 없음·이름만 프롬프트·재시작 정규화·한도/정렬·남의 게스트 차단·삭제 후 늦은 저장 차단·지워진 게스트에 연락처 거부·rmtree 락 밖·고아 정리·만료 11 · 예전 JSON의 `idle_version`·`idle_migrate_failures` 기본값 1(D31) — 12), `test_server.py`(미디어 화이트리스트·게스트 API/쿠키·업로드 제한(청크 포함)·WS 4404(남의 세션 포함)·연락처 → 첫 통화 비춤 → 다시 걸기 즉시 ready(idle 1회)·대화 없는 연락처·한도/입력 오류·남의 게스트 404·실패 연락처 재준비·삭제 시 세션 정리·메시지 검증·`job_stage` 순서·실패 롤백·만료(소유·게스트 만료)·교차 사이트 쓰기 403·빈 owner·삭제 경합(걸기·업로드)·SadTalker 문구 비노출·파일 없는 성공 → error · 조각 계약 — 미디어 이름 `_<nn>`·옛 이름 404, `job_stage`×3 → `job_segment`×2 → `job_complete`, 진행 중 `/api/status` 조각, 부분 결과 history 교체, 조각 0개 실패·롤백, 리스너 셋째 인자 · 통화 끊기 `EndCallTests` — 소유자만·404·두 번 200·세션 유지, 첫 영상 중 끊기 → done·조각 1개, 첫 조각 전 끊기 → error·롤백, 대기 중 턴 취소 → LLM 생략, TTS 스레드 SystemExit → error 5 · idle 이행(D31) — 예전 연락처 다음 통화에 교체, 생성 실패·교체 실패면 예전 idle 유지·통화 진행, 이행 중 재시작해도 예전 idle 사용 가능, 연달은 두 통화는 한 번만, 실패 재시도는 새 버전 기록·잔여물 삭제, 폴백·고속 경로 끔이면 버전 1, 2회 실패 뒤 중단·성공 시 초기화, 고속 경로 없으면 세지 않고 건너뜀, 새 연락처는 이행 안 함 11 — 53), `test_pipeline.py`(`split_segments` — 이으면 원문·모든 조각에 말할 글자·최소/최대 길이·문장 끝을 넘지 않음·결정적·잘게 쪼개지 않음·예측 틈 2초 미만·짧은 응답 한 조각·짧은 첫 문장·줄바꿈·쉼표 우선·꼬리 묶기·이모지/기호·닫는 따옴표/괄호 앞 문장 끝·전각 부호 25, `run_turn` — 조각 파일명·단계 순서·첫/둘째 조각 TTS·영상 실패·`should_stop`(시작 전·첫 음성 대기 중·첫 조각 뒤·다 보낸 뒤)·생산자 join·선행 상한·SystemExit 감싸기·막힌 생산자 정리 17 — 42), `test_render.py`(`feather_mask` 5 · `paste_rect` 6 · `expand_frames` 7 · `encoder_args` 2 · `render_video`를 실제 ffmpeg·가짜 생성기로 — step별 프레임 수·크기, 1프레임, 자리만 칠함, 오디오 스트림 유무, 빈 계수, 쓸 수 없는 경로·없는 인코더 → `RenderError` + 프로세스 남지 않음 8 · 인코더 프로세스 — stderr 파일·꼬리, kill 뒤 wait·모두 닫힘 2 · idle(D31) — `idle_motion`·`blink_ratio`·`blink_starts`·`idle_coeff` 16 — 46), `test_avatar.py`(고속 경로 성공·`frame_step` 전달·`RenderError`/아무 예외 폴백·`FAST_RENDER` 끔·`FaceNotFoundError` 전파·둘 다 실패 → `AvatarError`·keypoint import 실패면 고속 경로 생략 8 · idle(D31) — 새 방식 1개·기본 개수 1·실패 시 그 클립만 잡음 팰린드롬·고속 경로 없으면 바로 예전 방식·`legacy_paths`·`fallback=False`·얼굴 없음 전파·`fast_render_unavailable` 8 — 16 — `render_video`·SadTalker 는 목) — 합계 211(D31; D30 175). `test_render.py`는 torch(CPU)를 import하고, 그 안의 `render_video` 테스트는 ffmpeg(`media.get_ffmpeg_exe`)이 없으면 건너뛴다. 서버 import가 torch를 끌어오지 않아 약 1초.
+- 단위 테스트(unittest, GPU·네트워크 불필요): `.venv/Scripts/python.exe -m unittest discover -s backend/tests` — `test_llm.py`(키 풀 12), `test_persona.py`(파서·폴백 10 · 기본 말투(D33) — 분석 없으면 친근한 말투 블록과 규칙 1·말투 필드가 있으면 예전 프롬프트 그대로·요약만 있어도 기본 말투·정적 폴백에는 블록 없음 4 · 분석된 프롬프트가 예전과 같음(기준 문자열) 1 — 15), `test_media.py`(사진 정규화·무음 검출·참조 음성·m4a(색인 끝 포함)·겹침 병합·팰린드롬 16 · 브라우저 녹음 형식(D33) — Chrome WebM/Opus·Safari 조각난 MP4/AAC가 목소리 샘플로 받아짐 2 — 18), `test_tts.py`(텍스트 정규화·후처리 4), `test_guest_store.py`(저장 왕복·ID 형식·디스크에 프롬프트/대화 없음·이름만 프롬프트·재시작 정규화·한도/정렬·남의 게스트 차단·삭제 후 늦은 저장 차단·지워진 게스트에 연락처 거부·rmtree 락 밖·고아 정리·만료 11 · 예전 JSON의 `idle_version`·`idle_migrate_failures` 기본값 1(D31) — 12), `test_server.py`(미디어 화이트리스트·게스트 API/쿠키·업로드 제한(청크 포함)·WS 4404(남의 세션 포함)·연락처 → 첫 통화 비춤 → 다시 걸기 즉시 ready(idle 1회)·대화 없는 연락처·한도/입력 오류·남의 게스트 404·실패 연락처 재준비·삭제 시 세션 정리·메시지 검증·`job_stage` 순서·실패 롤백·만료(소유·게스트 만료)·교차 사이트 쓰기 403·빈 owner·삭제 경합(걸기·업로드)·SadTalker 문구 비노출·파일 없는 성공 → error · 조각 계약 — 미디어 이름 `_<nn>`·옛 이름 404, `job_stage`×3 → `job_segment`×2 → `job_complete`, 진행 중 `/api/status` 조각, 부분 결과 history 교체, 조각 0개 실패·롤백, 리스너 셋째 인자 · 통화 끊기 `EndCallTests` — 소유자만·404·두 번 200·세션 유지, 첫 영상 중 끊기 → done·조각 1개, 첫 조각 전 끊기 → error·롤백, 대기 중 턴 취소 → LLM 생략, TTS 스레드 SystemExit → error 5 · idle 이행(D31) — 예전 연락처 다음 통화에 교체, 생성 실패·교체 실패면 예전 idle 유지·통화 진행, 이행 중 재시작해도 예전 idle 사용 가능, 연달은 두 통화는 한 번만, 실패 재시도는 새 버전 기록·잔여물 삭제, 폴백·고속 경로 끔이면 버전 1, 2회 실패 뒤 중단·성공 시 초기화, 고속 경로 없으면 세지 않고 건너뜀, 새 연락처는 이행 안 함 11 — 53), `test_pipeline.py`(`split_segments` — 이으면 원문·모든 조각에 말할 글자·최소/최대 길이·문장 끝을 넘지 않음·결정적·잘게 쪼개지 않음·예측 틈 2초 미만·짧은 응답 한 조각·짧은 첫 문장·줄바꿈·쉼표 우선·꼬리 묶기·이모지/기호·닫는 따옴표/괄호 앞 문장 끝·전각 부호 25, `run_turn` — 조각 파일명·단계 순서·첫/둘째 조각 TTS·영상 실패·`should_stop`(시작 전·첫 음성 대기 중·첫 조각 뒤·다 보낸 뒤)·생산자 join·선행 상한·SystemExit 감싸기·막힌 생산자 정리 17 — 42), `test_render.py`(`feather_mask` 5 · `paste_rect` 6 · `expand_frames` 7 · `encoder_args` 2 · `render_video`를 실제 ffmpeg·가짜 생성기로 — step별 프레임 수·크기, 1프레임, 자리만 칠함, 오디오 스트림 유무, 빈 계수, 쓸 수 없는 경로·없는 인코더 → `RenderError` + 프로세스 남지 않음 8 · 인코더 프로세스 — stderr 파일·꼬리, kill 뒤 wait·모두 닫힘 2 · idle(D31) — `idle_motion`·`blink_ratio`·`blink_starts`·`idle_coeff` 16 — 46), `test_avatar.py`(고속 경로 성공·`frame_step` 전달·`RenderError`/아무 예외 폴백·`FAST_RENDER` 끔·`FaceNotFoundError` 전파·둘 다 실패 → `AvatarError`·keypoint import 실패면 고속 경로 생략 8 · idle(D31) — 새 방식 1개·기본 개수 1·실패 시 그 클립만 잡음 팰린드롬·고속 경로 없으면 바로 예전 방식·`legacy_paths`·`fallback=False`·얼굴 없음 전파·`fast_render_unavailable` 8 — 16 — `render_video`·SadTalker 는 목) — 합계 218(D33; D31 211; D30 175). `test_render.py`는 torch(CPU)를 import하고, 그 안의 `render_video` 테스트는 ffmpeg(`media.get_ffmpeg_exe`)이 없으면 건너뛴다. 서버 import가 torch를 끌어오지 않아 약 1초.
 - 정적 게이트: `npm run build`, `python -m py_compile backend/*.py`. 변경마다 적대적 리뷰.
 - live(GPU·브라우저 필요)는 `RUNBOOK.md` — 5a LLM 경로, 5b 모바일 재생, 5c 딥링크·WS, 6 음성, 6g 트리아지.
 
@@ -446,6 +447,8 @@ createRecognizer({ lang='ko-KR', interimResults=true, onResult(text,isFinal), on
 
 ### 12.2 심볼 (`persona.py`, D23에서 `pipeline.py`에서 분리)
 ```python
+DEFAULT_SPEECH_STYLE   # D33 — 친근한 기본 말투 4줄. speech_summary 가 비면 build_call_persona_prompt 가
+                       # "[말투 — 기본: 친근한 말투]" 블록으로 넣고 대화 규칙 1을 "위 친근한 말투를 처음부터 끝까지 지키세요."로 바꾼다
 PERSONA_FIELDS   # summary, communication_style, speech_level, vocabulary_examples, sentence_style,
                  # emoji_symbol_usage, texting_habits, emotional_tendencies, what_they_value,
                  # how_they_seek_response, relationship_dynamics
@@ -470,7 +473,7 @@ if cleaned and name:
     except Exception: return result                           # 어떤 예외도 세션 생성을 막지 않는다
     if other is not None: return PersonaResult(build_call_persona_prompt(analysis), other, analysis.my_persona, True)
 return result
-# _prepare_persona: 대화가 비면 호출하지 않는다(→ Contact.prompt() 이름만 기본 프롬프트). logger.info("contact %s persona analyzed=%s", …)   # bool만
+# _prepare_persona: 대화가 비면 호출하지 않는다(→ Contact.prompt() 이름만 기본 프롬프트 — 친근한 기본 말투 블록 포함, D33). logger.info("contact %s persona analyzed=%s", …)   # bool만
 ```
 - 카카오톡 머리말: 실제 PC export 첫 줄은 `"OOO 님과 카카오톡 대화"`(`assets/sample_chat.txt`) — D23 전까지 패턴이 `님과의`만 잡아 머리말이 하나도 걷히지 않았다 → `님과의?`(서버·프론트 `chatFile.ts` 동일).
 
@@ -480,6 +483,9 @@ return result
 ### 12.5 프론트 계약
 - `lib/chatFile.ts`: `MAX_CHAT_CHARS = 6000`, `parseKakaoChatTail(raw, max?)`.
 - FormData(`NewContactPage`): `photo`, `audio`, `chat_history`(선택 — 제출 시 1회 정규화, 비면 생략), `name`(필수, ≤30자), `my_name`(선택, 빈 값 생략). 파일은 `readAsText(file, 'utf-8')`.
+- 바로 녹음(D33): `hooks/useVoiceRecorder({minSeconds, maxSeconds, onDone(file, seconds), onError(message)})` → `{state: 'idle'|'starting'|'recording', seconds, start, stop, cancel}`. `recorderSupported()`는 `isSecureContext`·`getUserMedia`·`MediaRecorder`가 모두 있을 때만 true. `start()`는 클릭 핸들러 안에서 `getUserMedia({audio: {channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true}})`를 await 없이 바로 부르고(사용자 제스처), 형식은 `audio/webm;codecs=opus` → `audio/webm` → `audio/mp4` → `audio/ogg;codecs=opus` 중 `MediaRecorder.isTypeSupported`가 처음 true인 것(없으면 브라우저 기본값), 128kbps, 조각 없이 한 덩어리로 받는다. 결과는 `recording.{webm|m4a|ogg}` File이고 서버는 ffmpeg로 형식에 상관없이 읽는다 — 서버 계약은 그대로다(`audio`로 올림). 시도마다 번호를 매겨 늦게 끝난 `getUserMedia`·`onstop`은 마이크만 끄고 버린다. 끝내기·그만두기·오류·언마운트 어디서든 트랙을 모두 멈춘다. 5초 미만(`MIN_REC_SEC`)이면 버리고 오류 문구, 60초(`MAX_REC_SEC`)가 되면 저절로 `stop()`. 페이지가 가려지면(`visibilitychange` → hidden) 뒤 탭의 타이머 지연으로 60초를 넘기지 않도록 정상 `stop()` 경로로 녹음을 끝내고 결과를 남긴다. 녹음 결과도 업로드와 같은 크기 검사(30MB)를 거쳐 넘으면 "녹음이 너무 커요. 다시 녹음하거나 30MB 이하 파일을 골라 주세요."를 보인다. `NewContactPage`는 단계를 옮길 때 `recorder.cancel()`을 부르고 녹음기가 쉬지 않는 동안 이전·다음과 상단 뒤로 버튼을 `disabled`로 둔다(`components/PageHeader`의 선택 속성 `backDisabled`). 마이크를 켜는 중("그만두기")과 녹음 중("녹음 끝내기")은 한 버튼이 글자만 바꿔 포커스를 유지하고, 녹음이 어떤 이유로든 끝나면 포커스를 녹음 버튼으로 옮기며 화면 읽기 영역이 "녹음했어요 · N초"를 한 번 알린다.
+- 기본 사진(D33): `NewContactPage`의 `DEFAULT_PHOTOS`(female/male → `/defaults/*.jpg`). 누르면 `fetch`한 blob을 `default-<key>.jpg` File로 만들어 올린 사진과 같은 `photo` 상태·미리보기로 쓴다. 없는 경로는 SPA 폴백이 index.html(200)로 답하므로 `blob.type`이 `image/*`인지 확인하고, 타일 `<img>`의 `onError`가 한 번이라도 나면 기본 사진 칸 전체를 숨긴다. 사진 고르기 번호(`photoReqRef`)로 늦게 끝난 받기·미리보기가 나중 선택을 덮지 않게 한다. 받기에 성공하면 이전 오류를 지우고 실패하면 `console.warn`으로 원인을 남긴다. 타일은 `role="radiogroup"`/`"radio"` + `aria-checked`, roving tabindex, 방향키로 옮긴다.
+- 기본 말투(D33): `persona.build_call_persona_prompt`가 `speech_summary`가 비면 `DEFAULT_SPEECH_STYLE` 블록을 넣는다(§12.2). 대화 내역이 없는 연락처(`build_contact_prompt`)와 저장된 필드에 말투 항목이 없는 연락처(요약만 있는 경우 포함)에 해당한다. 정적 폴백(`build_persona`)에는 넣지 않는다.
 
 ### 12.6 프라이버시 체크리스트
 대화 원문·raw·정적 폴백 프롬프트는 in-memory만, `persona_fields`는 게스트 폴더 `contact.json`에만(응답 미포함), `/api/history`는 messages만, 로그는 bool/enum만.
@@ -502,7 +508,7 @@ output/guests/<gid: 32 hex>/
     idle_0.mp4 · _3dmm/  한 번 만든 대기 영상(D31부터 루프 1개 — 예전 연락처의 idle_1.mp4·잡음 wav는 이행 때 삭제)·3DMM 캐시 (wav는 서빙 안 함)
 output/sessions/<sid>/               통화별 응답 wav/mp4 (TTL 1시간, 지금과 같음)
 ```
-- 대화 원문과 원문이 든 정적 폴백 프롬프트는 디스크에 쓰지 않는다 — 연락처 객체의 메모리 필드로만 두어 서버가 살아 있는 동안의 통화에 쓴다. 재시작 뒤에는 저장된 분석 필드로 프롬프트를 다시 만들고, 분석이 없으면 이름만 넣은 기본 프롬프트를 쓴다.
+- 대화 원문과 원문이 든 정적 폴백 프롬프트는 디스크에 쓰지 않는다 — 연락처 객체의 메모리 필드로만 두어 서버가 살아 있는 동안의 통화에 쓴다. 재시작 뒤에는 저장된 분석 필드로 프롬프트를 다시 만들고, 분석이 없으면(말투 요약이 비어 있으면) 이름만 넣은 기본 프롬프트(친근한 기본 말투 블록 포함, D33)를 쓴다.
 - 서버 재시작 시(`_normalize_loaded`) `state=preparing`으로 남은 연락처는 대기 영상이 다 있으면 `ready`, 아니면 `error`("준비가 중단됐어요. 다시 걸면 다시 준비해요."). `ready`인데 대기 영상이 모자라면(파일 삭제·`IDLE_VIDEO_COUNT` 증가) `error`. 다시 걸면 대기 영상을 다시 만든다. 불러온 연락처는 `persona_done=True`(말투는 저장된 필드 또는 기본 프롬프트).
 - 쓰기는 원자적(`mkstemp` + `os.replace`). 게스트 `last_active`는 메모리에서 갱신하고 디스크에는 10분(`GUEST_TOUCH_PERSIST_S`)마다만 쓴다.
 - 삭제는 락 안에서 폴더를 `<root>/.trash-<hex>`로 옮기기만 하고(`_detach_locked`) `rmtree`는 락 밖에서 — 이벤트 루프에서 부르는 `get_guest`가 디스크 삭제를 기다리지 않게(독립 리뷰). `sweep_orphans`(게스트 정리 주기)가 남은 `.trash-*`와 `guest.json`이 **없는** 게스트 폴더(1시간 유예, `ORPHAN_GRACE_S` — 잠깐 못 읽는 경우는 지우지 않음)를 치운다.
@@ -518,7 +524,7 @@ GuestStore(root).create_guest() / get_guest(gid) / touch_guest(guest) / delete_g
                .delete_contact(gid, cid) / discard_contact(contact) / purge_deleted(contact) / sweep_orphans(now)
 Contact(id, guest_id, dir, name, my_name, created_at, last_called_at, call_count, state, error,
         persona_done, persona_analyzed, persona_fields, idle_done, idle_total, runtime_prompt*, deleted*)   # * 메모리 전용
-Contact.prompt() -> str          # runtime_prompt(이번 실행의 분석·정적 폴백) > 저장된 분석 필드(build_contact_prompt) > 이름만 넣은 기본 프롬프트
+Contact.prompt() -> str          # runtime_prompt(이번 실행의 분석·정적 폴백) > 저장된 분석 필드(build_contact_prompt) > 이름만 넣은 기본 프롬프트(친근한 기본 말투 포함, D33)
 Contact.public() -> dict          # 응답용 — 분석 필드·프롬프트 미포함
 # session_manager.py
 SessionManager.create_contact(guest, photo, audio, chat, name, my_name) -> Contact   # 정규화 저장 → 분석(I/O) ∥ idle(GPU)

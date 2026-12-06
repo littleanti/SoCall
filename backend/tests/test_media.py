@@ -181,5 +181,37 @@ class PalindromeTests(TempCase):
                                                     os.path.join(self.tmp, "out.mp4")))
 
 
+class BrowserRecordingTests(TempCase):
+    """MediaRecorder 결과물(Chrome WebM/Opus, Safari 조각난 MP4/AAC)도 목소리 샘플로 받아진다 — LOG D33."""
+
+    def _encode(self, args):
+        # 말소리 6초 + 사이 무음. 파이프(stdout)로 받아 길이 헤더가 없는 스트리밍 컨테이너를 만든다(MediaRecorder 방식).
+        y = np.concatenate([tone(2.5, amp=0.2), silence(0.5), tone(3.0, freq=330.0, amp=0.2)])
+        cmd = [media.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0", *args, "pipe:1"]
+        r = subprocess.run(cmd, input=wav_bytes(y), capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        self.assertGreater(len(r.stdout), 1000)
+        return r.stdout
+
+    def _check(self, data):
+        dst = os.path.join(self.tmp, "ref.wav")
+        seconds = media.prepare_reference_audio(data, dst)
+        self.assertGreaterEqual(seconds, 3.0)
+        out, sr = sf.read(dst, dtype="float32")
+        self.assertEqual(sr, SR)
+        self.assertGreaterEqual(len(out) / sr, 3.0)
+        self.assertGreater(float(np.max(np.abs(out))), 0.1)
+
+    def test_chrome_webm_opus(self):
+        data = self._encode(["-c:a", "libopus", "-b:a", "32k", "-f", "webm"])
+        self.assertEqual(data[:4], bytes([0x1A, 0x45, 0xDF, 0xA3]))  # EBML
+        self._check(data)
+
+    def test_safari_fragmented_mp4_aac(self):
+        data = self._encode(["-c:a", "aac", "-b:a", "64k", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4"])
+        self.assertEqual(data[4:8], b"ftyp")
+        self._check(data)
+
+
 if __name__ == "__main__":
     unittest.main()

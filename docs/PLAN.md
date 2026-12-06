@@ -28,6 +28,7 @@
 | — | 휴대폰 음성 시작 실패 — 워치독·권한 팝업 대기 | ✅ (실기기 확인 대기) | D27 |
 | M14 | 통화 화면 영상통화형 레이아웃 + 음소거 | ✅ (실기기 확인 대기) | D28, D29 |
 | M15 | 응답 속도 최대화 + idle 자연스러운 연결 | ✅ 완료 (2026-12-05) | D30, D31, D32 |
+| M16 | 연락처 만들기 편의 — 바로 녹음 · 기본 사진 · 기본 말투 | ✅ 완료 (2026-12-06) | D33 |
 
 ## M00 — 프로토타입 → FastAPI 이전 ✅ 완료 (2026-06-08)
 - [x] Streamlit 프로토타입: Ollama → XTTS v2 → SadTalker (D2)
@@ -131,6 +132,13 @@
 - [x] 15f idle 한 개짜리 주기 루프 — 8초 `idle_0.mp4` 1개, SadTalker 무음 idle 표정 + 깜빡임 2번(생성 프레임에 맞춤) + 작은 머리 흔들림(yaw 0.04·pitch 0.02·roll 0.01rad), 처음·끝 10프레임 정지 자세. 고속 경로를 못 쓰거나 실패하면 그 한 개를 예전 방식(잡음 + 팰린드롬)으로 — LOG D31
 - [x] 15g idle 재생 — `<video loop>` 하나가 맨 아래에서 늘 불투명하게 돌고 응답만 그 위에 300ms 페이드(교체·무작위·더블 버퍼 제거, video 4 → 3, `resumeIdle`). 예전 연락처는 다음 통화 때 한 번 다시 생성(`idle_version`, `.idle_new` + `os.replace`, 실패 시 예전 idle 유지·2회 상한, 예전 방식으로는 폴백하지 않음)
 - [x] 15h 검증 — 처음↔끝 PSNR 48.7dB·프레임 간 평균차 0.053(예전 0.065~0.068), Chrome 40초 멈춤 0ms·빠진 프레임 0·되감기 간격 최대 54.5ms, 응답 위아래 idle 불투명도 1 유지, 새 연락처 준비 6.1s·이행 6.2s → 0.0s, unittest 211, `tsc`·build, 독립 리뷰 APPROVE(LOW 2 수정·2 수용). 휴대폰 실기기: 사용자가 갤럭시 폰에서 "만족스럽게 동작함"으로 확인(2026-12-05, LOG D32 — iOS Safari는 미확인)
+
+## M16 — 연락처 만들기 편의 ✅ 완료 (2026-12-06)
+> 사용자 요청(2026-12-06): 목소리 바로 녹음, 여성·남성 기본 사진, 대화 내역이 없으면 친근한 말투
+- [x] 16a 바로 녹음 — `hooks/useVoiceRecorder.ts`(MediaRecorder, 5~60초), ③ 단계 "지금 녹음하기" · 읽을 문장 · 미리듣기 · "다시 녹음하기", 녹음 중 이전·다음 잠금, 쓸 수 없는 환경 안내 — LOG D33
+- [x] 16b 기본 사진 — `public/defaults/{female,male}.jpg`(Gemini 웹 앱에서 생성한 가상 인물 얼굴 클로즈업, 1024² JPEG 159,483·167,931B), ② 단계 선택 칸(받기 실패 시 숨김)
+- [x] 16c 기본 말투 '친근한' — `persona.DEFAULT_SPEECH_STYLE` 프롬프트 블록(분석이 없을 때), 화면 문구 "친근한 말투" 2곳
+- [x] 16d 검증 — unittest 218 OK(211 → +7) · `tsc --noEmit` 0 · `npm run build` 통과, live(녹음 형식 파일 + 기본 사진 2장 → 연락처 ready·idle 1/1), Playwright 녹음 흐름(가짜 마이크). 독립 리뷰(APPROVE with comments — MEDIUM 2 + LOW 수정 반영) 뒤 재검증 backend unittest 218 OK · tsc 0 · build 통과 · 브라우저 재확인, 상세는 LOG D33
 
 ## 검증 기준 (PRD Acceptance 매핑)
 - A1~A3 LLM 경로 → M5 live(§5a) · A4 모바일 재생 → §5b · A5 딥링크/WS → §5c

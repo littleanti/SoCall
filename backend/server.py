@@ -396,7 +396,7 @@ async def create_contact(
     request: Request,
     photo: UploadFile = File(...),
     audio: UploadFile = File(...),
-    chat_history: str = Form(""),      # 선택 — 없으면 이름만 넣은 기본 말투
+    chat_history: str = Form(""),      # 선택 — 없으면 이름만 넣은 기본 프롬프트(친근한 기본 말투)
     name: str = Form(""),              # 상대방(아바타) 이름 — 필수
     my_name: str = Form(""),           # 대화 속 나의 이름 — 선택(이중 분석·호칭)
 ):
