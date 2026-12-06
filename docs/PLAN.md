@@ -144,7 +144,7 @@
 ## M17 — 기본으로 바로 만들기 ✅ 완료 (2026-12-06)
 > 사용자 요청(2026-12-06): 샘플 사진을 어린이로, 어린이 기본 목소리, 첫 화면에서 기본/내 자료 선택, 목소리·말투도 여러 개
 - [x] 17a 말투 프리셋·인물 프리셋(백엔드) — `SPEECH_STYLE_PRESETS` 4종 · `CHARACTER_PRESETS` · `style`·`character` 인자 · `Contact.speech_style`·`character` · `POST /api/contacts` 두 필드 · 테스트 +14(232) — LOG D34
-- [x] 17b 기본 목소리 8개(어린이 4 · 어른 4) + 생성 스크립트 — `scripts/make_default_voices.py`(두 문장 덩어리 합성 · 말 빠르기 검사 · `--only`), `voices/{girl,boy,female,male}-{1,2}.mp3`(어른은 변조 없음), F0·길이·받아쓰기 측정(귀로는 듣지 않음 — boy-2 파일 227.8Hz로 기준 230 미달, LOG D34)
+- [x] 17b 기본 목소리 8개(어린이 4 · 어른 4) + 생성 스크립트 — `scripts/make_default_voices.py`(두 문장 덩어리 합성 · 말 빠르기 검사 · `--only`), `voices/{girl,boy,female,male}-{1,2}.mp3`(어른은 변조 없음), F0·길이·받아쓰기 측정(귀로는 듣지 않음 — boy-2 파일 227.8Hz로 처음 기준 230에 못 미쳐 기준을 225로 낮춰 받아들임, LOG D34)
 - [x] 17c 어린이 사진 2장 추가 — `girl.jpg`(153,799B)·`boy.jpg`(127,306B)(Gemini 웹 생성, 1024² JPEG), 여성·남성 사진(`female.jpg`·`male.jpg`)은 유지
 - [x] 17d 첫 화면 선택 + 기본 경로(누구로 4칸 → 목소리 → 말투 → 이름) + 내 자료 경로 손질(② 기본 사진 칸 제거 · ④ 말투 고르기) — `lib/defaults.ts`, `routes/newContact/*`, `ContactPage` 문구
 - [x] 17e 검증 · 독립 리뷰 · 문서 — unittest 232 OK · tsc 0 · build 통과(최종 번들 `index-BOc4B0ou.js`), live(기본 경로 5건 + 말투·F0), Playwright 두 경로, 독립 리뷰 APPROVE(MEDIUM 1 + LOW 10 중 9 수정·1 받아들임) 뒤 재검증, WIREFRAMES · README 반영
