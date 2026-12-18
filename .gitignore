@@ -220,6 +220,9 @@ __marimo__/
 # output
 output/
 
+# 사업 문서 — 공개 저장소에 올리지 않고 로컬에만 둔다 (LOG D39)
+docs/business/
+
 # Libs
 gfpgan/
 SadTalker/

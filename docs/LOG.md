@@ -3,6 +3,19 @@
 > 작성 규칙은 루트 [`CLAUDE.md`](../CLAUDE.md) GR-1을 따른다. 최신 항목이 맨 위, `Dn`은 이 파일 안에서만 통용되는 일련번호다.
 > 헤더: 미푸시 `## [Unreleased] — <작업일> · Dn. 제목` → 푸시 `## [<푸시일>] — Dn. 제목` (작업일이 푸시일과 다르면 `— <작업일> ·`를 남긴다).
 
+## [2026-12-19] — D39. 사업계획서 폴더 `docs/business/`를 git에서 제외 [chore]
+- 상태: 완료
+- 배경: D38 정리 때 `docs/business/socall.md`(2026-12-19 00:08 생성, 정부 지원사업 사업계획서 초안)를 커밋하지 않고 사용자에게 물었다 — 저장소가 공개(GitHub visibility PUBLIC)라 올리면 누구나 읽는다. 사용자 답(2026-12-19) "올리지 않기" — 로컬에만 두고 git이 무시하도록 한다.
+- 범위: 루트 `.gitignore`에 `docs/business/` 한 줄(설명 주석 포함). 파일 자체는 그대로 두고 읽거나 고치지 않는다.
+- 문서 검토(4종): PRD — 해당 없음 — 요구사항·범위가 바뀌지 않는다. TRD — 해당 없음 — 설계·계약·구성값이 바뀌지 않는다. PLAN — 해당 없음 — 마일스톤 작업이 아니다. LOG — 변경 예정: 이 항목.
+- 변경 파일(예정): `.gitignore`, `docs/LOG.md`.
+- 검증(예정): `git check-ignore -v docs/business/socall.md`가 새 규칙을 가리키고, `git status`에 `docs/business/`가 더 나오지 않는다.
+- 재검토(②): 이 규칙은 이미 커밋된 파일에는 듣지 않는다 — `docs/business/` 아래는 커밋된 적이 없어(`git log --all -- docs/business` 0건) 이력에서 지울 것은 없다. `.gitignore` 자체는 공개되므로 폴더 이름이 드러나지만 내용은 드러나지 않는다 — 주석에도 내용은 적지 않는다.
+- 실제 수행: `.gitignore`의 `output/` 아래에 `docs/business/` 규칙과 한 줄 주석을 더했다. `docs/business/socall.md`는 그대로 로컬에 있다(읽거나 고치지 않음).
+- 예정과 달라진 점: 없음.
+- 변경 파일: `.gitignore`, `docs/LOG.md`.
+- 검증: `git check-ignore -v docs/business/socall.md` → `.gitignore`의 새 규칙(`docs/business/`)을 가리킨다. `git status`에 `docs/business/`가 더 나오지 않는다. 통과.
+
 ## [2026-12-19] — D38. 문서 정리 — 지금 구현과 어긋나는 `docs/PERSONA.md` 삭제 [docs]
 - 상태: 완료
 - 배경: 사용자 요청(2026-12-19) "D:\yoon\codes\SoCall\docs 여기서 이제 더 사용하지 않는 문서는 정리하고 커밋 푸시해주라. 괜히 혼란만 줄것이 있다면. 다 필요하다면 그냥 두고".
