@@ -540,7 +540,7 @@ createRecognizer({ lang='ko-KR', interimResults=true, onResult(text,isFinal), on
 
 ## 12. 페르소나 분석 계약 (대화 내역 → 통화 프롬프트)
 
-> 구현 LOG D15. 상세: `PERSONA.md`.
+> 구현 LOG D15. 분석 프롬프트 원문은 `backend/persona.py`(예전 `PERSONA.md`는 LOG D38에서 삭제).
 
 ### 12.0 설계 결정
 - 분석은 `llm.get_client().generate(ANALYSIS_SYSTEM, [prompt], json_mode=True, max_output_tokens=4096, temperature=0.3, timeout=60)` — 키 풀 로테이션을 통화와 공유한다(D22).

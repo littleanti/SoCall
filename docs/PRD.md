@@ -12,7 +12,6 @@
 | `PLAN.md` | 마일스톤(`M*`)·작업 항목 | 정정 + 체크 |
 | `LOG.md` | 변경 이력(`Dn`) | 추가(append) |
 | `WIREFRAMES.md` | 화면 설계(시작·홈·만들기·프로필·설정·통화) + UX 조사 | 보조 |
-| `PERSONA.md` | 페르소나 분석 상세(§4.8의 단일 참조) | 보조 |
 | `RUNBOOK.md` | live 수동 검증 절차 | 보조 |
 | `VOICE_TROUBLESHOOTING.md` | 음성 인식 장애 트리아지 | 보조 |
 
@@ -98,7 +97,7 @@ SoCall(Social Call)은 돌아가신 가족·지인을 그리워하는 노인을 
 - FR-28. half-duplex — 작업 진행·응답 재생 중엔 마이크를 끈다. 권한 거부·network·장치 없음 같은 회복 불가 오류는 즉시 텍스트 모드로 전환하고 원인을 안내한다. *구현: `startListening` 가드, `FATAL_SPEECH_ERRORS`, `fallbackToText`*
 
 ### 4.8 대화 내역 기반 페르소나 분석
-> 상세 단일 참조: `PERSONA.md`. 계약: TRD §12.
+> 계약: TRD §12. 분석 프롬프트 원문은 `backend/persona.py`. (예전 상세 문서 `PERSONA.md`는 구현과 어긋나 삭제 — LOG D38)
 
 - FR-29. 대화 내역은 textarea 붙여넣기 또는 `.txt` 첨부로 넣는다(카카오톡 export 머리말 자동 정리, 말미 6000자). *구현: `NewContactPage` 4단계, `lib/chatFile.ts`*
 - FR-30. 상대방 이름(`name`, 필수)과 나의 이름(`my_name`, 선택)을 받는다. `name`=아바타가 연기할 인물, `my_name`=노인 사용자(호칭). *구현: `NewContactPage` 1단계, `POST /api/contacts`*

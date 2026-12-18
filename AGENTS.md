@@ -35,7 +35,7 @@ The backend is a **FastAPI** server orchestrating a three-stage AI pipeline (LLM
 ## For AI Agents
 
 ### Working In This Directory
-- **작업 규칙**: 루트 `CLAUDE.md` GR-1/GR-2 — 모든 작업 명령은 `docs/PRD.md`·`TRD.md`·`PLAN.md`·`LOG.md` 갱신으로 시작하고 끝낸다. 보조 문서: `docs/WIREFRAMES.md`·`PERSONA.md`·`RUNBOOK.md`·`VOICE_TROUBLESHOOTING.md`.
+- **작업 규칙**: 루트 `CLAUDE.md` GR-1/GR-2 — 모든 작업 명령은 `docs/PRD.md`·`TRD.md`·`PLAN.md`·`LOG.md` 갱신으로 시작하고 끝낸다. 보조 문서: `docs/WIREFRAMES.md`·`RUNBOOK.md`·`VOICE_TROUBLESHOOTING.md`.
 - **Architecture is FastAPI backend + React SPA frontend.** The live app is the FastAPI server (`backend/server.py` + `session_manager.py` + `pipeline.py` and its stage modules) serving the React build (`frontend/dist/`). The old Jinja2 templates + vanilla-JS UI (`backend/templates/`, `backend/static/`) and the Streamlit `socall.py`/`app.py` are **retired/removed** — do not reintroduce them. Project memory references to Streamlit/LivePortrait are stale; the current talking-head engine is **SadTalker**.
 - **Frontend lives in `frontend/` and must be built before serving.** `frontend/dist` is gitignored; run `cd frontend && npm install && npm run build` after cloning or changing frontend code. The backend serves whatever is in `dist`.
 - **All configuration goes through `backend/config.py`.** Never hardcode paths, ports, or model names elsewhere — add a constant to `backend/config.py` and import it.

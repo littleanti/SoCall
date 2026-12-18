@@ -3,6 +3,29 @@
 > 작성 규칙은 루트 [`CLAUDE.md`](../CLAUDE.md) GR-1을 따른다. 최신 항목이 맨 위, `Dn`은 이 파일 안에서만 통용되는 일련번호다.
 > 헤더: 미푸시 `## [Unreleased] — <작업일> · Dn. 제목` → 푸시 `## [<푸시일>] — Dn. 제목` (작업일이 푸시일과 다르면 `— <작업일> ·`를 남긴다).
 
+## [2026-12-19] — D38. 문서 정리 — 지금 구현과 어긋나는 `docs/PERSONA.md` 삭제 [docs]
+- 상태: 완료
+- 배경: 사용자 요청(2026-12-19) "D:\yoon\codes\SoCall\docs 여기서 이제 더 사용하지 않는 문서는 정리하고 커밋 푸시해주라. 괜히 혼란만 줄것이 있다면. 다 필요하다면 그냥 두고".
+- 조사(`docs/` 아래 추적 문서 8개 — 참조처·마지막 수정·내용이 지금 코드와 맞는지):
+  - `PRD`·`TRD`·`PLAN`·`LOG` — GR-1 필수 문서. 그대로.
+  - `WIREFRAMES.md` — D36까지 계속 갱신되고 프런트 코드 주석 16곳이 절을 가리킨다. 그대로.
+  - `VOICE_TROUBLESHOOTING.md` — 2026-06-12 작성일을 단 장애 분석 보고서. 환경 원인(보안 컨텍스트·Google 음성 서비스·OS 마이크)과 5분 트리아지는 지금도 맞고, `speech.ts`·`useVoiceInput.ts` 주석이 B1~B5·§2·§4를 근거로 가리킨다. 그대로.
+  - `RUNBOOK.md` — live 수동 검증 절차. PRD A4·A5·A8과 PLAN의 열린 live 항목이 이 문서를 가리키고, 다른 곳에 같은 절차가 없다. 일부 문장은 낡았다(7단계 `SetupPage` — 지금은 연락처 만들기, 제목 "Phase 5"). 필요한 문서라 그대로 둔다 — 낡은 문장 손질은 이번 범위가 아니다.
+  - **`PERSONA.md` — 삭제.** 2026-06-09 커밋 한 번 뒤로 고친 적이 없고, 지금 구현과 어긋나는 서술이 핵심 절마다 있다: Gemini→Ollama 폴백·qwen3:4b(D22에서 Gemini 단일, 백엔드에 Ollama·qwen 0건), `SetupPage`→`POST /api/session` 데이터 흐름(D26에서 연락처·`POST /api/contacts`), "persona_fields는 in-memory만"(지금은 `contact.json`에 저장 — TRD §12.4·§12.6). 그런데 PRD 문서 표와 §4.8은 이 문서를 "단일 참조"라 부른다 — 혼란의 원천이다. 지금 계약은 TRD §12(D33·D34·D36까지 갱신)와 PRD §4.8 FR-29~37이 모두 담고 있어, 지워도 잃는 현재 정보가 없다(설계 이력은 git과 LOG D15에 남는다).
+  - 추적하지 않는 것: `docs/business/socall.md`(2026-12-19 00:08 생성 — 사용자 쪽에서 막 만든 사업계획서 초안, 이번 정리 대상 아님. 저장소가 공개라 사용자 확인 없이 커밋하지 않는다), `docs/.omc/`(gitignore 대상 에이전트 상태 — 손대지 않는다).
+- 문서 검토(4종): PRD — 변경 예정: 문서 표의 `PERSONA.md` 행 삭제, §4.8 머리말의 "상세 단일 참조: `PERSONA.md`" → TRD §12. TRD — 변경 예정: §12 머리말 "상세: `PERSONA.md`" 삭제. PLAN — 해당 없음 — 마일스톤 작업이 아니고 PLAN에 `PERSONA.md` 참조가 없다. LOG — 변경 예정: 이 항목(예전 항목의 `PERSONA.md` 언급은 이력이라 그대로 둔다).
+- 변경 파일(예정): `docs/PERSONA.md`(삭제), `docs/{LOG,PRD,TRD}.md`, `AGENTS.md`(보조 문서 목록), `backend/persona.py`(머리 주석 2곳의 `docs/PERSONA.md` → TRD §12 — 주석만).
+- 검증(예정): 저장소 전체에서 `PERSONA.md` 참조가 LOG 이력 말고는 남지 않는지 grep, `backend/persona.py` 구문 확인(주석만 바뀌므로 테스트는 비대상).
+- 재검토(②): (a) 지우기 전에 `PERSONA.md`에만 있고 아직 맞는 내용이 있는지 다시 봤다 — 필드 목록(TRD §12.2·FR-31), 이중/단일 분석(FR-33), JSON 추출(FR-36·§12.2), 폴백(FR-35·§12.3), 통화 프롬프트 규칙(FR-34), 프라이버시(§12.6)는 PRD·TRD에 있고, 분석 지침(실제 표현 그대로 인용·지어내기 금지·문장 2~3개 인용)과 말투 요약에 쓰는 필드는 `persona.py`의 프롬프트·`speech_summary`에 그대로 있다. 옮겨 적을 것은 없다. (b) 조사의 `RUNBOOK.md` 낡은 문장은 `SetupPage`와 제목뿐이다 — 5c의 `/call/:sessionId`는 지금 라우트에도 있어 낡지 않았다. 정정 없음.
+- 실제 수행:
+  - `docs/PERSONA.md` 삭제(`git rm`). 마지막 내용은 이 항목 직전 커밋(`1ee41f0`)에서 볼 수 있다.
+  - 참조 정리: PRD 문서 표의 행 삭제, PRD §4.8·TRD §12 머리말을 "계약: TRD §12, 분석 프롬프트 원문은 `backend/persona.py`"로(삭제 사실과 LOG D38을 한 구절로 남김), `AGENTS.md` 보조 문서 목록, `backend/persona.py` 머리 주석 2곳(주석만).
+  - 남긴 문서: `WIREFRAMES.md`·`VOICE_TROUBLESHOOTING.md`·`RUNBOOK.md`(이유는 위 조사). `RUNBOOK.md`의 낡은 문장(`SetupPage`, 제목 "Phase 5")은 고치지 않았다.
+  - 손대지 않은 것: `docs/business/socall.md`(추적 안 함 — 커밋하지 않았다), `docs/.omc/`(gitignore).
+- 예정과 달라진 점: 없음.
+- 변경 파일: `docs/PERSONA.md`(삭제), `docs/{LOG,PRD,TRD}.md`, `AGENTS.md`, `backend/persona.py`(주석).
+- 검증: 저장소 전체 grep(`node_modules`·`dist`·`.venv`·`SadTalker`·`output` 제외)에서 `PERSONA.md`는 LOG 이력과 삭제를 알리는 PRD·TRD 두 구절에만 남는다. `backend/persona.py` `py_compile` 통과. 테스트는 비대상(주석·문서만 바뀜) — 미실행.
+
 ## [2026-12-06] — D37. 휴대폰 실기기 확인 결과 반영 — D36의 "휴대폰 실기기 미확인" 정정 [docs]
 - 상태: 완료
 - 배경: 사용자 확인(2026-12-06, D36 푸시 뒤) "서버 닫아줘. 잘 된다 실기기 확인함." 문서 반영은 따로 요청받지 않았다 — D36과 PLAN M19가 "실기기 확인 대기"로 남아 있어, D32 때와 같은 방식으로 기록한다(GR-1 "검증 결과는 사실대로 기록").
